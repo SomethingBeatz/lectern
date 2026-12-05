@@ -181,6 +181,18 @@
     </form>
   </dialog>
 
+  <!-- Confirmation -->
+  <dialog id="confirm-dialog" class="dialog dialog-sm">
+    <form onsubmit="return false">
+      <h2 id="confirm-title"></h2>
+      <p class="help" id="confirm-message"></p>
+      <div class="dialog-actions">
+        <button type="button" id="confirm-cancel" class="btn btn-ghost">Cancel</button>
+        <button type="button" id="confirm-ok" class="btn btn-danger">OK</button>
+      </div>
+    </form>
+  </dialog>
+
   <div class="toast" id="toast" role="status" hidden></div>
 
   <script src="/static/vendor/katex/katex.min.js"></script>

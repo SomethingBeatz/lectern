@@ -36,6 +36,28 @@ function toast(msg, ms = 4000) {
   toast.timer = setTimeout(() => (t.hidden = true), ms);
 }
 
+/* In-app confirmation. The browser's confirm() isn't shown by the desktop app's web view. */
+function confirmDialog(title, message, okLabel = "OK") {
+  const dlg = $("#confirm-dialog");
+  $("#confirm-title").textContent = title;
+  $("#confirm-message").textContent = message;
+  $("#confirm-ok").textContent = okLabel;
+  dlg.showModal();
+  $("#confirm-cancel").focus();
+  // Answer straight from the buttons (and Esc) rather than the dialog's "close"
+  // event, which some web views don't deliver reliably.
+  return new Promise((resolve) => {
+    const finish = (answer) => {
+      $("#confirm-ok").onclick = $("#confirm-cancel").onclick = dlg.oncancel = null;
+      if (dlg.open) dlg.close();
+      resolve(answer);
+    };
+    $("#confirm-ok").onclick = () => finish(true);
+    $("#confirm-cancel").onclick = () => finish(false);
+    dlg.oncancel = (e) => { e.preventDefault(); finish(false); }; // Esc
+  });
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, opts);
   if (!res.ok) {
@@ -106,8 +128,11 @@ function renderLibrary() {
     };
     li.querySelector(".doc-del").onclick = async (e) => {
       e.stopPropagation();
-      if (!confirm(`Remove “${d.name}” from the library?`)) return;
-      await api(`/api/docs/${d.id}`, { method: "DELETE" });
+      const ok = await confirmDialog(`Remove “${d.name}”?`, "It will be deleted from your library. The original file on your computer isn't affected.", "Remove");
+      if (!ok) return;
+      try { await api(`/api/docs/${d.id}`, { method: "DELETE" }); }
+      catch (err) { toast(`Couldn't remove it: ${err.message}`); return; }
+      toast(`Removed “${d.name}”`);
       state.selected.delete(d.id); store.set("selected", [...state.selected]);
       if (state.currentId === d.id) closeDoc();
       refreshDocs();
@@ -315,7 +340,7 @@ $("#doc-content").addEventListener("click", (e) => {
   if (block) Reader.jump(+block.dataset.idx);
 });
 document.addEventListener("keydown", (e) => {
-  if (e.target.closest("input, textarea, select, [contenteditable]") || $("#settings").open) return;
+  if (e.target.closest("input, textarea, select, [contenteditable]") || document.querySelector("dialog[open]")) return;
   if (e.code === "Space" && state.currentId) { e.preventDefault(); Reader.toggle(); }
   else if (e.key === "ArrowDown" && e.altKey) Reader.jump(Reader.index + 1);
   else if (e.key === "ArrowUp" && e.altKey) Reader.jump(Reader.index - 1);
