@@ -10,6 +10,39 @@ A study reader for **PDFs, Word documents and LaTeX** that renders maths properl
 
 Reading and read-aloud work without an API key. The assistant and PDF maths conversion need a [Claude API key](https://console.anthropic.com/settings/keys).
 
+Lectern comes in two forms that share the same interface and Rust backend:
+
+- **Desktop app** for macOS, Windows and Linux. Everything runs on your computer.
+- **Self-hosted web app** (Docker). Use it from any browser, including on iPad and iPhone.
+
+---
+
+## Desktop app
+
+Download the installer for your computer from the repository's **Releases** page:
+
+| Computer | File |
+|---|---|
+| Mac with Apple Silicon (M1 and later) | `Lectern_<version>_aarch64.dmg` |
+| Mac with Intel | `Lectern_<version>_x64.dmg` |
+| Windows | `Lectern_<version>_x64-setup.exe` (or `.msi`) |
+| Linux | `.AppImage`, `.deb` or `.rpm` |
+
+The apps aren't code-signed yet, so the first launch shows a warning:
+
+- **Mac:** right-click Lectern in Applications → **Open** → **Open**. If macOS says the app is damaged, run `xattr -cr /Applications/Lectern.app` in Terminal.
+- **Windows:** on the SmartScreen screen click **More info** → **Run anyway**.
+
+Your library is kept in the app's data folder (on a Mac, `~/Library/Application Support/com.somethingbeatz.lectern`). Add your Claude API key from **Settings** in the app.
+
+**Making a release:** push a version tag, e.g. `git tag v0.2.0 && git push origin v0.2.0`. The *Desktop apps* workflow builds all four installers (about 15–20 minutes) and attaches them to a draft release, which you then publish. You can also start it by hand from the Actions tab.
+
+---
+
+## iPad and iPhone
+
+Use the self-hosted web app: open it in Safari, tap **Share** → **Add to Home Screen**. It gets its own icon and opens full screen like an app, and read-aloud uses the device's built-in voices. Your server needs to be reachable from the device, ideally over HTTPS (see below).
+
 ---
 
 ## Deploy with Docker (recommended)
@@ -66,13 +99,18 @@ Uploads can be large, so raise the proxy's body-size limit if it has one (nginx:
 
 ---
 
-## Run locally without Docker
+## Development
 
-Requires Python 3.11+ on macOS or Linux.
+Requires [Rust](https://rustup.rs). On Linux the desktop app also needs `libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf`.
 
 ```bash
-./setup.sh   # creates .venv, installs packages, downloads pandoc if needed
-./run.sh     # http://127.0.0.1:8000
+./setup.sh                    # downloads pandoc into tools/ and desktop/binaries/
+./run.sh                      # web server at http://127.0.0.1:8000
+cargo test --workspace        # tests
+
+cargo install tauri-cli --version "^2" --locked   # once
+cd desktop && cargo tauri dev                     # desktop app
+cd desktop && cargo tauri build                   # installer for this computer
 ```
 
 Put `ANTHROPIC_API_KEY=...` in a `.env` file, or add the key from Settings in the app.
@@ -82,21 +120,25 @@ Put `ANTHROPIC_API_KEY=...` in a `.env` file, or add the key from Settings in th
 ## How it works
 
 ```
-app/
-  server.py      FastAPI: library storage, uploads, conversion jobs, chat streaming, password gate
-  converters.py  pandoc (docx/tex/md → HTML + Markdown), PyMuPDF (PDF text, page chunking)
-  ai.py          Claude: PDF → Markdown/LaTeX transcription, study-assistant chat
-  fragment.html  pandoc template (keeps document titles)
-static/
+crates/lectern-core/     the backend (library), served over HTTP by both apps
+  src/lib.rs             routes, background conversion jobs, password / desktop-token gate
+  src/convert.rs         pandoc (docx/tex/md → HTML + Markdown), PDF text extraction and splitting
+  src/claude.rs          Claude API: PDF → Markdown/LaTeX transcription, study-assistant chat
+  src/storage.rs         the document library on disk
+crates/lectern-server/   self-hosted server binary (used by the Docker image)
+desktop/                 Tauri desktop app: starts the backend on 127.0.0.1 with a random
+                         token and opens it in a native window; bundles pandoc
+static/                  the interface, embedded into both binaries
   index.html, app.css, app.js   the interface
   speech.js                     read-aloud: KaTeX MathML → Speech Rule Engine → Web Speech API
   vendor/                       KaTeX, Speech Rule Engine, marked, DOMPurify (served locally)
 ```
 
-- **Word and LaTeX** are converted by [pandoc](https://pandoc.org). Word equations become LaTeX, which KaTeX renders.
+- **One backend, two shells.** The desktop app runs the same backend as the server, privately: it listens only on 127.0.0.1 and accepts requests only from its own window, which is given a random token at startup.
+- **Word and LaTeX** are converted by [pandoc](https://pandoc.org), which the desktop app bundles and the Docker image installs. Word equations become LaTeX, which KaTeX renders.
 - **PDFs** are imported straight away as plain text. With an API key, Claude (`claude-opus-5-5`) then transcribes them in 8-page chunks into Markdown with LaTeX maths, and the reader switches to that version when it's ready. **Original PDF** shows the file itself for comparison.
 - **The assistant** gets the selected documents with each question. Converted documents are sent as text; PDFs not yet transcribed are sent as the PDF itself. Prompt caching keeps follow-up questions cheap.
-- **Read-aloud** uses the browser's built-in voices. Chrome and Edge include good online voices; on macOS you can add higher-quality voices under System Settings → Accessibility → Spoken Content.
+- **Read-aloud** uses the system's built-in voices. On macOS you can add higher-quality voices under System Settings → Accessibility → Spoken Content. On Linux the desktop app depends on WebKitGTK's speech support, which varies by distribution; if it's silent, use the web version in Chrome or Firefox.
 
 ### Limits
 

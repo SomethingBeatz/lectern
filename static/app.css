@@ -95,6 +95,7 @@ select {
 .topbar {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex: none;
+  padding-top: max(8px, env(safe-area-inset-top)); /* iPhone notch when added to the Home Screen */
 }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 17px; letter-spacing: .2px; }
 .brand svg { width: 26px; height: 26px; stroke: none; }

@@ -1,0 +1,12 @@
+[package]
+name = "lectern-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+dotenvy = "0.15.7"
+lectern-core = { version = "0.1.0", path = "../lectern-core" }
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
