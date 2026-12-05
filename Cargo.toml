@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["crates/lectern-core", "crates/lectern-server", "desktop"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

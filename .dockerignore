@@ -1,8 +1,9 @@
-.venv
 .git
 .github
+target
 data
 tools
+desktop/binaries
+desktop/gen
 .env
-**/__pycache__
 *.md

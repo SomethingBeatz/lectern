@@ -1,0 +1,13 @@
+{
+  "name": "Lectern",
+  "short_name": "Lectern",
+  "description": "Study reader for PDFs, Word and LaTeX with read-aloud and an AI study assistant",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f1ea",
+  "theme_color": "#2f5d50",
+  "icons": [
+    { "src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

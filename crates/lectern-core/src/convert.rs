@@ -1,0 +1,230 @@
+//! Turn imported files into HTML (for reading) and Markdown (for the AI assistant).
+//!
+//! Word, LaTeX and Markdown go through pandoc, which turns equations into LaTeX that
+//! the browser renders with KaTeX. PDFs get a quick text extraction here; Claude can
+//! later transcribe them properly (see `claude.rs`).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
+
+use anyhow::{Context, Result, anyhow, bail};
+use regex::Regex;
+
+/// Template that keeps the document title/author (pandoc drops them from fragments).
+pub const FRAGMENT_TEMPLATE: &str = "$if(title)$\n<h1 class=\"doc-main-title\">$title$</h1>\n$endif$\n$if(author)$\n<p class=\"doc-author\">$for(author)$$author$$sep$, $endfor$</p>\n$endif$\n$body$\n";
+
+static PAGE_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<p>\s*\[\[PAGE (\d+)\]\]\s*</p>").unwrap());
+static MEDIA_SRC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"src="(media/[^"]+)""#).unwrap());
+
+/// Find pandoc: `PANDOC_PATH`, then next to this executable (the desktop app bundles
+/// it there), then `tools/pandoc` (local dev), then `PATH`.
+pub fn find_pandoc() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("PANDOC_PATH") {
+        return Some(PathBuf::from(p));
+    }
+    let exe_name = if cfg!(windows) { "pandoc.exe" } else { "pandoc" };
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        let beside = dir.join(exe_name);
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    let local = PathBuf::from("tools").join(exe_name);
+    if local.is_file() {
+        return Some(local.canonicalize().unwrap_or(local));
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths).map(|d| d.join(exe_name)).find(|p| p.is_file())
+    })
+}
+
+pub struct Pandoc {
+    pub path: Option<PathBuf>,
+    template: PathBuf,
+}
+
+impl Pandoc {
+    pub fn new(data_dir: &Path) -> Result<Self> {
+        let template = data_dir.join("fragment-template.html");
+        std::fs::write(&template, FRAGMENT_TEMPLATE)?;
+        Ok(Self { path: find_pandoc(), template })
+    }
+
+    fn run(&self, args: &[&str], cwd: &Path, stdin: Option<&str>) -> Result<String> {
+        let pandoc = self
+            .path
+            .as_ref()
+            .ok_or_else(|| anyhow!("pandoc is missing. Reinstall the app, or install pandoc from pandoc.org."))?;
+        let mut cmd = Command::new(pandoc);
+        cmd.args(args)
+            .current_dir(cwd)
+            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash
+        }
+        let mut child = cmd.spawn().context("starting pandoc")?;
+        if let Some(input) = stdin {
+            child.stdin.take().unwrap().write_all(input.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!(if err.is_empty() { "pandoc failed".to_string() } else { err });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Word / LaTeX / Markdown / text -> (html, markdown).
+    pub fn convert(&self, src: &Path, kind: &str, doc_id: &str) -> Result<(String, String)> {
+        let cwd = src.parent().context("bad path")?;
+        let name = src.file_name().and_then(|n| n.to_str()).context("bad file name")?;
+        let reader = match kind {
+            "docx" => "docx",
+            "tex" => "latex",
+            _ => "markdown-raw_html", // never pass raw HTML from a file through
+        };
+        let template = format!("--template={}", self.template.display());
+        let mut html_args = vec!["-f", reader, "-t", "html5", "--mathjax", "--wrap=none", template.as_str()];
+        if kind == "docx" {
+            html_args.push("--extract-media=media");
+        }
+        html_args.push(name);
+        let html = self.run(&html_args, cwd, None)?;
+        let md = self.run(&["-f", reader, "-t", "markdown-raw_html", "--wrap=none", name], cwd, None)?;
+        let html = MEDIA_SRC.replace_all(&html, format!(r#"src="/api/docs/{doc_id}/files/$1""#).as_str());
+        Ok((html.into_owned(), md))
+    }
+
+    /// Claude's Markdown transcription -> HTML, with page markers.
+    pub fn markdown_to_html(&self, md: &str, cwd: &Path) -> Result<String> {
+        let html = self.run(&["-f", "markdown-raw_html", "-t", "html5", "--mathjax", "--wrap=none"], cwd, Some(md))?;
+        Ok(PAGE_MARK
+            .replace_all(&html, r#"<div class="page-marker" data-page="$1">Page $1</div>"#)
+            .into_owned())
+    }
+}
+
+pub fn pdf_page_count(bytes: &[u8]) -> Result<usize> {
+    Ok(lopdf::Document::load_mem(bytes)?.get_pages().len())
+}
+
+/// Quick, offline text extraction. Maths comes out imperfect; AI can fix it later.
+pub fn pdf_text(bytes: &[u8]) -> Result<(String, String)> {
+    // pdf-extract can panic on unusual PDFs; treat that as a normal error.
+    let pages = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem_by_pages(bytes))
+        .map_err(|_| anyhow!("couldn't read text from this PDF"))?
+        .map_err(|e| anyhow!("couldn't read text from this PDF: {e}"))?;
+    let mut html = String::new();
+    let mut md = String::new();
+    for (i, page) in pages.iter().enumerate() {
+        let n = i + 1;
+        html.push_str(&format!("<div class=\"page-marker\" data-page=\"{n}\">Page {n}</div>\n"));
+        md.push_str(&format!("\n\n--- Page {n} ---\n\n"));
+        for para in page.split("\n\n") {
+            let text = para.split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.is_empty() {
+                continue;
+            }
+            html.push_str(&format!("<p>{}</p>\n", html_escape::encode_text(&text)));
+            md.push_str(&text);
+            md.push_str("\n\n");
+        }
+    }
+    if pages.iter().all(|p| p.trim().is_empty()) {
+        html.push_str("<p><em>No text found. This may be a scanned PDF. Use “Fix equations with AI” to read it.</em></p>");
+    }
+    Ok((html, md))
+}
+
+/// Split a PDF into chunks of `per` pages: (first_page, last_page, pdf_bytes), 1-indexed.
+pub fn pdf_chunks(bytes: &[u8], per: usize) -> Result<Vec<(usize, usize, Vec<u8>)>> {
+    let doc = lopdf::Document::load_mem(bytes)?;
+    let total = doc.get_pages().len();
+    let mut chunks = Vec::new();
+    let mut start = 1;
+    while start <= total {
+        let end = (start + per - 1).min(total);
+        let mut part = doc.clone();
+        let drop: Vec<u32> = (1..=total as u32).filter(|p| (*p as usize) < start || (*p as usize) > end).collect();
+        part.delete_pages(&drop);
+        part.prune_objects();
+        part.compress();
+        let mut out = Vec::new();
+        part.save_to(&mut out)?;
+        chunks.push((start, end, out));
+        start = end + 1;
+    }
+    Ok(chunks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::content::{Content, Operation};
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    /// Build a PDF with `n` pages, each saying "Page i".
+    fn sample_pdf(n: usize) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"});
+        let resources_id = doc.add_object(dictionary! {"Font" => dictionary! {"F1" => font_id}});
+        let mut kids = Vec::new();
+        for i in 1..=n {
+            let content = Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 24.into()]),
+                    Operation::new("Td", vec![72.into(), 700.into()]),
+                    Operation::new("Tj", vec![Object::string_literal(format!("Page {i}"))]),
+                    Operation::new("ET", vec![]),
+                ],
+            };
+            let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            });
+            kids.push(page_id.into());
+        }
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => kids, "Count" => n as i64, "Resources" => resources_id,
+        }));
+        let catalog_id = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        doc.trailer.set("Root", catalog_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn splits_pdf_into_page_chunks() {
+        let pdf = sample_pdf(19);
+        let chunks = pdf_chunks(&pdf, 8).unwrap();
+        let ranges: Vec<_> = chunks.iter().map(|(a, b, _)| (*a, *b)).collect();
+        assert_eq!(ranges, vec![(1, 8), (9, 16), (17, 19)]);
+        // Each chunk is a valid PDF with the right pages in it.
+        assert_eq!(pdf_page_count(&chunks[2].2).unwrap(), 3);
+        let text = pdf_extract::extract_text_from_mem(&chunks[1].2).unwrap();
+        assert!(text.contains("Page 9") && text.contains("Page 16") && !text.contains("Page 17"), "{text}");
+    }
+
+    #[test]
+    fn extracts_text_with_page_markers() {
+        let (html, md) = pdf_text(&sample_pdf(2)).unwrap();
+        assert!(html.contains(r#"data-page="2""#));
+        assert!(html.contains("<p>Page 1</p>"), "{html}");
+        assert!(md.contains("--- Page 2 ---"));
+    }
+
+    #[test]
+    fn rejects_garbage_pdf() {
+        assert!(pdf_text(b"not a pdf").is_err());
+    }
+}

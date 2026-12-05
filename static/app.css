@@ -76,6 +76,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .btn-primary { background: var(--primary); color: var(--primary-ink); }
 .btn-accent { background: var(--accent); color: var(--accent-ink); }
 .btn-ghost { background: transparent; border-color: var(--border-strong); }
+.btn-danger { background: var(--danger); color: var(--surface); }
 .btn:hover { filter: brightness(1.06); }
 .btn:disabled { opacity: .5; cursor: default; }
 .icon-btn {
@@ -95,6 +96,7 @@ select {
 .topbar {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex: none;
+  padding-top: max(8px, env(safe-area-inset-top)); /* iPhone notch when added to the Home Screen */
 }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 17px; letter-spacing: .2px; }
 .brand svg { width: 26px; height: 26px; stroke: none; }
@@ -294,6 +296,8 @@ select {
 .dialog a { color: var(--primary); }
 .help { color: var(--muted); font-size: 13px; margin: 0; }
 .form-error { color: var(--danger); margin: 0; font-size: 13.5px; }
+.dialog-sm { width: min(400px, calc(100% - 32px)); }
+.dialog-sm h2 { font-size: 18px; overflow-wrap: anywhere; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .toast {
   position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 40;
