@@ -228,6 +228,9 @@ function renderNotice(doc) {
   const n = $("#doc-notice");
   n.className = "notice"; n.hidden = true; n.innerHTML = "";
   if (doc.kind !== "pdf" || doc.status !== "ready") return;
+  // Dismissed notices stay hidden for that document until its state changes.
+  const dismissKey = `noticeHidden.${doc.id}.${doc.source}.${doc.enhance_error ? "err" : "ok"}`;
+  if (!doc.enhancing && store.get(dismissKey, false)) return;
   n.hidden = false;
   if (doc.enhancing) {
     const p = doc.progress || {}; const pct = p.total ? (100 * p.done) / p.total : 5;
@@ -246,6 +249,16 @@ function renderNotice(doc) {
       try { await api(`/api/docs/${doc.id}/enhance`, { method: "POST" }); refreshDocs(); openDoc(doc.id, { keepScroll: true }); }
       catch (e) { toast(e.message); }
     };
+  }
+  if (!doc.enhancing) {
+    const close = document.createElement("button");
+    close.className = "notice-close";
+    close.type = "button";
+    close.title = "Dismiss";
+    close.setAttribute("aria-label", "Dismiss");
+    close.textContent = "×";
+    close.onclick = () => { store.set(dismissKey, true); n.hidden = true; };
+    n.appendChild(close);
   }
 }
 

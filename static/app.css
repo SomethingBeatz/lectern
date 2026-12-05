@@ -163,6 +163,8 @@ select {
 }
 .notice.info { background: var(--primary-soft); }
 .notice .grow { flex: 1; min-width: 200px; }
+.notice-close { border: 0; background: none; color: inherit; opacity: .65; cursor: pointer; font-size: 20px; line-height: 1; padding: 2px 6px; border-radius: 6px; margin-left: -4px; }
+.notice-close:hover { opacity: 1; background: rgba(127, 127, 127, .18); }
 .progress { height: 6px; width: 140px; background: var(--border); border-radius: 3px; overflow: hidden; }
 .progress > div { height: 100%; background: var(--primary); transition: width .3s; }
 
