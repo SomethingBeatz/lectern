@@ -294,6 +294,12 @@ select {
 .dialog label { font-weight: 600; }
 .dialog input { border: 1px solid var(--border-strong); border-radius: 8px; padding: 8px 10px; background: var(--paper); }
 .dialog a { color: var(--primary); }
+.dialog select { width: 100%; }
+#base-url-row:not([hidden]) { display: flex; flex-direction: column; gap: 8px; }
+.dialog label.check { font-weight: 400; display: flex; align-items: center; gap: 6px; font-size: 13.5px; color: var(--muted); }
+.dialog label.check input { padding: 0; }
+.model-row { display: flex; gap: 8px; align-items: center; }
+.model-row select { flex: 1; min-width: 0; }
 .help { color: var(--muted); font-size: 13px; margin: 0; }
 .form-error { color: var(--danger); margin: 0; font-size: 13.5px; }
 .dialog-sm { width: min(400px, calc(100% - 32px)); }

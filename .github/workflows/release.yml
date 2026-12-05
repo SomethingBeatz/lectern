@@ -1,8 +1,12 @@
 name: Desktop apps
 
 # Builds installers for macOS (Apple Silicon + Intel), Windows and Linux and attaches
-# them to a draft GitHub release. Trigger by pushing a tag like v0.2.0, or run it
-# manually from the Actions tab.
+# them to a GitHub release. Trigger by pushing a tag like v0.2.0 (published once all
+# four builds succeed, which is when installed apps see the update), or run it manually
+# from the Actions tab for a test build (left as a draft).
+#
+# Updates are signed: the repo needs the secrets TAURI_SIGNING_PRIVATE_KEY and
+# TAURI_SIGNING_PRIVATE_KEY_PASSWORD (from `cargo tauri signer generate`).
 on:
   push:
     tags: ["v*"]
@@ -72,6 +76,8 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: desktop
           tauriScript: cargo tauri
@@ -85,8 +91,22 @@ jobs:
             - **Windows**: `Lectern_*_x64-setup.exe` (or the `.msi`)
             - **Linux**: `.AppImage`, `.deb` or `.rpm`
 
+            Already have Lectern 0.2.0 or later? It updates itself: you'll be asked when you open it.
+
             The apps aren't code-signed yet, so the first time you open one:
             - Mac: right-click the app → Open → Open (or run `xattr -cr /Applications/Lectern.app`)
             - Windows: on the SmartScreen warning click "More info" → "Run anyway"
           releaseDraft: true
           prerelease: false
+          includeUpdaterJson: true
+
+  # Publish only when every platform built, so latest.json always lists all of them.
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${{ github.ref_name }}" --repo "${{ github.repository }}" --draft=false --latest

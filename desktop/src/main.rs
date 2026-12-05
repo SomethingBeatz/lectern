@@ -4,15 +4,78 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::time::Duration;
+
 use tauri::webview::NewWindowResponse;
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_updater::UpdaterExt;
 
 fn is_local(url: &tauri::Url) -> bool {
     matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
 }
 
+/// Ask the user a yes/no question in a native dialog.
+async fn ask(app: &AppHandle, title: &str, message: String, yes: &str, no: &str) -> bool {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(message)
+        .title(title)
+        .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()))
+        .show(move |answer| {
+            let _ = tx.send(answer);
+        });
+    rx.await.unwrap_or(false)
+}
+
+/// Look for a newer release on GitHub; if there is one, offer to install it and restart.
+/// Returns true if the user said "Later", so we don't ask again this session.
+async fn check_for_update(app: &AppHandle) -> Result<bool, Box<dyn std::error::Error>> {
+    let Some(update) = app.updater()?.check().await? else {
+        return Ok(false);
+    };
+    let notes = update.body.as_deref().map(|b| b.trim()).filter(|b| !b.is_empty());
+    let message = format!(
+        "Lectern {} is available (you have {}).{}\n\nInstall it now? Lectern will restart when it's done.",
+        update.version,
+        update.current_version,
+        notes.map(|n| format!("\n\n{}", n.chars().take(600).collect::<String>())).unwrap_or_default()
+    );
+    if !ask(app, "Update available", message, "Install and restart", "Later").await {
+        return Ok(true);
+    }
+    match update.download_and_install(|_, _| {}, || {}).await {
+        Ok(()) => app.restart(),
+        Err(e) => {
+            app.dialog()
+                .message(format!("The update couldn't be installed: {e}\n\nYou can download it from github.com/SomethingBeatz/lectern/releases."))
+                .title("Update failed")
+                .kind(MessageDialogKind::Error)
+                .show(|_| {});
+            Ok(true)
+        }
+    }
+}
+
+/// Check shortly after launch, then twice a day while the app stays open.
+fn start_update_checks(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        loop {
+            match check_for_update(&app).await {
+                Ok(true) => break, // user chose "Later"
+                Ok(false) => {}
+                Err(e) => eprintln!("Update check failed: {e}"),
+            }
+            tokio::time::sleep(Duration::from_secs(12 * 60 * 60)).await;
+        }
+    });
+}
+
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let token = uuid::Uuid::new_v4().simple().to_string();
@@ -20,7 +83,6 @@ fn main() {
                 data_dir,
                 password: None,
                 local_token: Some(token.clone()),
-                api_key: std::env::var("ANTHROPIC_API_KEY").ok(),
             })?;
             let listener = tauri::async_runtime::block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
             let port = listener.local_addr()?.port();
@@ -50,6 +112,10 @@ fn main() {
                     NewWindowResponse::Deny
                 })
                 .build()?;
+            // Dev builds (`cargo run`) don't update themselves.
+            if !cfg!(debug_assertions) {
+                start_update_checks(app.handle().clone());
+            }
             Ok(())
         })
         .run(tauri::generate_context!())

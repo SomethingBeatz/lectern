@@ -150,8 +150,8 @@
         </button>
       </form>
       <div class="ai-locked" id="ai-locked" hidden>
-        <p><strong>Connect Claude to use the assistant.</strong><br>Add your Claude API key in Settings. Reading and read-aloud work without it.</p>
-        <button class="btn btn-accent" id="ai-locked-btn">Add API key</button>
+        <p><strong>Connect an AI service to use the assistant.</strong><br>Claude, OpenAI, Google Gemini (free tier), OpenRouter (free models) or any compatible service. Reading and read-aloud work without one.</p>
+        <button class="btn btn-accent" id="ai-locked-btn">Connect a service</button>
       </div>
     </aside>
   </div>
@@ -168,15 +168,31 @@
   <!-- Settings -->
   <dialog id="settings" class="dialog">
     <form method="dialog" id="settings-form">
-      <h2>Settings</h2>
-      <label for="api-key">Claude API key</label>
-      <input id="api-key" type="password" autocomplete="off" placeholder="sk-ant-…">
-      <p class="help">Powers the study assistant and turns maths in PDFs into proper equations. Create a key at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com</a>. It's stored on the Lectern server, in its data folder, and never sent to the browser.</p>
+      <h2>AI service</h2>
+      <p class="help">Powers the study assistant and turns maths in PDFs into proper equations. Reading and read-aloud work without one.</p>
+      <label for="ai-provider">Service</label>
+      <select id="ai-provider"></select>
+      <p class="help" id="provider-note"></p>
+      <div id="base-url-row" hidden>
+        <label for="ai-base-url">API address</label>
+        <input id="ai-base-url" type="url" autocomplete="off" placeholder="https://api.example.com/v1">
+      </div>
+      <label for="api-key">API key</label>
+      <input id="api-key" type="password" autocomplete="off">
+      <label for="ai-model">Model</label>
+      <div class="model-row">
+        <select id="ai-model"><option value="">Load the list first</option></select>
+        <button type="button" class="btn btn-ghost btn-sm" id="load-models">Load models</button>
+      </div>
+      <label class="check"><input type="checkbox" id="free-only"> Show only free models <span id="free-count"></span></label>
+      <input id="ai-model-other" type="text" autocomplete="off" placeholder="Model name, e.g. llama-3.3-70b" hidden>
+      <p class="help" id="model-help"></p>
+      <p class="help">Keys are stored on the Lectern server, in its data folder, and never sent back to the browser.</p>
       <p class="help" id="ai-state"></p>
       <p class="form-error" id="settings-error" hidden></p>
       <div class="dialog-actions">
         <button value="cancel" class="btn btn-ghost" formnovalidate>Close</button>
-        <button id="settings-save" class="btn btn-accent" value="default">Save key</button>
+        <button id="settings-save" class="btn btn-accent" value="default">Save and use</button>
       </div>
     </form>
   </dialog>

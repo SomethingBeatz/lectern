@@ -240,7 +240,7 @@ function renderNotice(doc) {
       ${doc.enhance_error ? `<span>Some pages failed: ${escapeHtml(doc.enhance_error)}</span>` : ""}`;
   } else {
     n.innerHTML = `<span class="grow">${doc.enhance_error ? `AI conversion failed: ${escapeHtml(doc.enhance_error)}. ` : ""}This is the PDF's raw text, so equations may be jumbled.</span>
-      <button class="btn btn-accent btn-sm" id="enhance-btn">${state.ai ? "Fix equations with AI" : "Add API key to fix equations"}</button>`;
+      <button class="btn btn-accent btn-sm" id="enhance-btn">${state.ai ? "Fix equations with AI" : "Connect AI to fix equations"}</button>`;
     $("#enhance-btn").onclick = async () => {
       if (!state.ai) return openSettings();
       try { await api(`/api/docs/${doc.id}/enhance`, { method: "POST" }); refreshDocs(); openDoc(doc.id, { keepScroll: true }); }
@@ -576,32 +576,114 @@ $("#new-chat").onclick = () => {
 $("#selection-clear").onclick = () => { state.pendingSelection = null; $("#selection-chip").hidden = true; };
 
 /* ======================================================== settings */
-function setAI(on) {
-  state.ai = on;
-  $("#ai-locked").hidden = on;
-  $("#ai-state").textContent = on ? "✓ A key is configured. Saving a new one replaces it." : "No key configured yet.";
+const ai = { providers: [], active: null, models: {} };
+function setAI(status) {
+  state.ai = !!status.ai;
+  $("#ai-locked").hidden = state.ai;
+  $("#ai-state").textContent = state.ai ? `In use: ${status.provider_label} · ${status.model}` : "No AI service connected yet.";
 }
-function openSettings() {
+const currentProvider = () => ai.providers.find((p) => p.id === $("#ai-provider").value);
+function formBody() {
+  const sel = $("#ai-model").value;
+  return {
+    provider: $("#ai-provider").value,
+    api_key: $("#api-key").value.trim() || null,
+    base_url: $("#ai-base-url").value.trim() || null,
+    model: (sel === "__other" ? $("#ai-model-other").value.trim() : sel) || null,
+  };
+}
+const PRICE_GROUPS = { free: "Free", paid: "Paid", unknown: "Price not listed" };
+function fillModels(list, chosen) {
+  const sel = $("#ai-model");
+  sel.innerHTML = "";
+  const freeOnly = $("#free-only").checked;
+  const shown = freeOnly ? list.filter((m) => m.price === "free") : list;
+  const groups = {};
+  for (const m of shown) {
+    const tags = [m.price === "free" && "free", m.vision === true && "reads images", m.vision === false && "text only"].filter(Boolean);
+    const g = groups[m.price] || (groups[m.price] = sel.appendChild(Object.assign(document.createElement("optgroup"), { label: PRICE_GROUPS[m.price] })));
+    g.appendChild(new Option(tags.length ? `${m.name} (${tags.join(", ")})` : m.name, m.id));
+  }
+  if (chosen && !shown.some((m) => m.id === chosen)) sel.add(new Option(chosen, chosen), 0);
+  const nFree = list.filter((m) => m.price === "free").length;
+  $("#free-count").textContent = list.length ? `(${nFree} of ${list.length})` : "";
+  list = shown;
+  sel.add(new Option("Other (type a name)…", "__other"));
+  sel.value = chosen || (list[0] ? list[0].id : "__other");
+  onModelChange();
+}
+function onModelChange() {
+  const p = currentProvider(); const id = $("#ai-model").value;
+  $("#ai-model-other").hidden = id !== "__other";
+  const m = (ai.models[p.id] || []).find((x) => x.id === id);
+  const cost = !m ? ""
+    : m.price === "free" ? (p.id === "gemini" ? "Free on Google's free tier, with daily limits. " : "Free to use, with rate limits. ")
+    : m.price === "paid" ? "Paid: charged per use. "
+    : "This service doesn't say whether this model is free. ";
+  const vision = p.id === "anthropic" ? ""
+    : m && m.vision === false ? "This model can't read images, so it can chat but can't fix equations in PDFs."
+    : "To fix equations in PDFs, choose a model that reads images.";
+  $("#model-help").textContent = cost + vision;
+}
+function showProvider() {
+  const p = currentProvider();
   $("#settings-error").hidden = true;
+  $("#provider-note").innerHTML = escapeHtml(p.note) + (p.key_url ? ` <a href="${p.key_url}" target="_blank" rel="noopener">Get a key</a>.` : "");
+  $("#base-url-row").hidden = !p.needs_base_url;
+  $("#ai-base-url").value = p.base_url || "";
   $("#api-key").value = "";
+  $("#api-key").placeholder = p.has_key ? "Saved. Leave blank to keep it." : "Paste your key";
+  if (ai.models[p.id]) fillModels(ai.models[p.id], p.model);
+  else {
+    fillModels([], p.model);
+    if (!p.model) { $("#ai-model").innerHTML = ""; $("#ai-model").add(new Option("Load the list first", "")); $("#ai-model").add(new Option("Other (type a name)…", "__other")); }
+    if (p.has_key && (!p.needs_base_url || p.base_url)) loadModels(true);
+  }
+}
+async function loadModels(quiet) {
+  const p = currentProvider(); const btn = $("#load-models");
+  btn.disabled = true; btn.textContent = "Loading…";
+  try {
+    const r = await api("/api/settings/models", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(formBody()) });
+    ai.models[p.id] = r.models;
+    if (currentProvider() === p) fillModels(r.models, $("#ai-model").value && $("#ai-model").value !== "__other" ? $("#ai-model").value : p.model);
+  } catch (err) {
+    if (!quiet) { $("#settings-error").textContent = err.message; $("#settings-error").hidden = false; }
+  } finally { btn.disabled = false; btn.textContent = "Load models"; }
+}
+async function openSettings() {
+  $("#settings-error").hidden = true;
+  try {
+    const s = await api("/api/settings");
+    ai.providers = s.providers; ai.active = s.active;
+  } catch (e) { return toast(e.message); }
+  const sel = $("#ai-provider");
+  sel.innerHTML = "";
+  const hasFree = { gemini: " · free tier", openrouter: " · free models" };
+  for (const p of ai.providers) sel.add(new Option(p.label + (hasFree[p.id] || "") + (p.ready ? " ✓" : ""), p.id));
+  sel.value = ai.active || "anthropic";
+  showProvider();
   $("#settings").showModal();
 }
+$("#ai-provider").onchange = showProvider;
+$("#ai-model").onchange = onModelChange;
+$("#free-only").onchange = () => { const p = currentProvider(); fillModels(ai.models[p.id] || [], $("#ai-model").value !== "__other" ? $("#ai-model").value : p.model); };
+$("#load-models").onclick = () => loadModels(false);
+$("#api-key").onchange = () => { if ($("#api-key").value.trim()) loadModels(true); };
 $("#settings-btn").onclick = $("#ai-locked-btn").onclick = openSettings;
 $("#settings-save").onclick = async (e) => {
   e.preventDefault();
-  const key = $("#api-key").value.trim();
-  if (!key) return;
   const btn = $("#settings-save");
   btn.disabled = true; btn.textContent = "Checking…";
   try {
-    await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ api_key: key }) });
-    setAI(true);
+    const s = await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(formBody()) });
+    setAI(s);
     $("#settings").close();
-    toast("Connected to Claude. The study assistant is ready.");
+    toast(`Connected to ${s.provider_label}. The study assistant is ready.`);
     if (state.currentId) openDoc(state.currentId, { keepScroll: true });
   } catch (err) {
     $("#settings-error").textContent = err.message; $("#settings-error").hidden = false;
-  } finally { btn.disabled = false; btn.textContent = "Save key"; }
+  } finally { btn.disabled = false; btn.textContent = "Save and use"; }
 };
 
 /* ======================================================== start */
@@ -609,7 +691,7 @@ $("#settings-save").onclick = async (e) => {
   applyPrefs();
   try {
     const s = await api("/api/status");
-    setAI(s.ai);
+    setAI(s);
     await refreshDocs();
     const wanted = new URLSearchParams(location.search).get("doc") || store.get("lastDoc", null);
     if (wanted && state.docs.some((d) => d.id === wanted)) openDoc(wanted);

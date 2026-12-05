@@ -142,6 +142,28 @@ pub fn pdf_text(bytes: &[u8]) -> Result<(String, String)> {
     Ok((html, md))
 }
 
+/// Render every page to PNG for services that read images rather than PDFs.
+/// Pages are scaled so the longer side is about 1600 px: readable maths, modest uploads.
+pub fn pdf_page_pngs(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    use hayro::hayro_interpret::InterpreterSettings;
+    use hayro::hayro_syntax::Pdf;
+    use hayro::vello_cpu::color::palette::css::WHITE;
+    use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+
+    let pdf = Pdf::new(bytes.to_vec()).map_err(|e| anyhow!("couldn't open this PDF for rendering: {e:?}"))?;
+    let cache = RenderCache::new();
+    let interpreter = InterpreterSettings::default();
+    let settings = RenderSettings::default();
+    let mut pages = Vec::new();
+    for page in pdf.pages().iter() {
+        let (w, h) = page.render_dimensions();
+        let scale = (1600.0 / w.max(h).max(1.0)).clamp(0.5, 3.0);
+        let pixmap = render(page, &cache, &interpreter, &settings, &PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE });
+        pages.push(pixmap.into_png().map_err(|e| anyhow!("couldn't encode page image: {e:?}"))?);
+    }
+    Ok(pages)
+}
+
 /// Split a PDF into chunks of `per` pages: (first_page, last_page, pdf_bytes), 1-indexed.
 pub fn pdf_chunks(bytes: &[u8], per: usize) -> Result<Vec<(usize, usize, Vec<u8>)>> {
     let doc = lopdf::Document::load_mem(bytes)?;
@@ -221,6 +243,13 @@ mod tests {
         assert!(html.contains(r#"data-page="2""#));
         assert!(html.contains("<p>Page 1</p>"), "{html}");
         assert!(md.contains("--- Page 2 ---"));
+    }
+
+    #[test]
+    fn renders_pages_to_png() {
+        let pngs = pdf_page_pngs(&sample_pdf(2)).unwrap();
+        assert_eq!(pngs.len(), 2);
+        assert_eq!(&pngs[0][1..4], b"PNG");
     }
 
     #[test]
