@@ -10,6 +10,7 @@ base64 = "0.23.1"
 dotenvy = "0.15.7"
 eventsource-stream = "0.2.3"
 futures = "0.3.34"
+hayro = { version = "0.9.0", features = ["embed-fonts"] }
 html-escape = "0.3.1"
 lopdf = "0.48.0"
 mime_guess = "2.0.5"
@@ -20,7 +21,6 @@ rust-embed = "8.14.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["full"] }
-tokio-stream = "0.1.19"
 tracing = "0.1.44"
 uuid = { version = "1.29.3", features = ["v4"] }
 

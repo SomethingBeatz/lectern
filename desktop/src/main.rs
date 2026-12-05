@@ -20,7 +20,6 @@ fn main() {
                 data_dir,
                 password: None,
                 local_token: Some(token.clone()),
-                api_key: std::env::var("ANTHROPIC_API_KEY").ok(),
             })?;
             let listener = tauri::async_runtime::block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
             let port = listener.local_addr()?.port();

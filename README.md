@@ -1,14 +1,14 @@
 # Lectern
 
-A study reader for **PDFs, Word documents and LaTeX** that renders maths properly, **reads documents aloud (equations included)**, and has an **AI study assistant** powered by Claude.
+A study reader for **PDFs, Word documents and LaTeX** that renders maths properly, **reads documents aloud (equations included)**, and has an **AI study assistant**. Use Claude, OpenAI, Google Gemini, OpenRouter (which has free models) or any OpenAI-compatible service.
 
 - **Import many files at once.** Drag and drop PDFs, `.docx`, `.tex`, Markdown or text files into a library.
-- **Real maths everywhere.** Word equation-editor maths, typed LaTeX (`$x^2$`, `$$…$$`, `\(…\)`), and `.tex` files all render with KaTeX. Maths in PDFs is turned into LaTeX by Claude, page by page.
+- **Real maths everywhere.** Word equation-editor maths, typed LaTeX (`$x^2$`, `$$…$$`, `\(…\)`), and `.tex` files all render with KaTeX. Maths in PDFs is turned into LaTeX by AI, page by page.
 - **Read aloud.** Click any paragraph to start reading from there. Equations are spoken naturally ("x equals the fraction with numerator negative b plus or minus the square root of…") using Speech Rule Engine, with a *Precise* mode for exact structure. You can change the speed and voice, and highlight any text to hear just that part.
 - **Study assistant.** Ask questions about one document or tick several to use them together. Quick actions: summarise, explain the equations, quiz me, flashcards, explain simply. Select a passage and press **Explain**. Answers render with LaTeX and can be read aloud too.
 - **Easy on the eyes.** Light and dark themes, adjustable text size, and a choice of serif, sans or Atkinson Hyperlegible fonts.
 
-Reading and read-aloud work without an API key. The assistant and PDF maths conversion need a [Claude API key](https://console.anthropic.com/settings/keys).
+Reading and read-aloud work without an API key. The assistant and PDF maths conversion need an API key from one of the supported services. Google Gemini has a free tier, and OpenRouter has free models. Claude gives the best results on maths-heavy PDFs.
 
 Lectern comes in two forms that share the same interface and Rust backend:
 
@@ -33,7 +33,7 @@ The apps aren't code-signed yet, so the first launch shows a warning:
 - **Mac:** right-click Lectern in Applications → **Open** → **Open**. If macOS says the app is damaged, run `xattr -cr /Applications/Lectern.app` in Terminal.
 - **Windows:** on the SmartScreen screen click **More info** → **Run anyway**.
 
-Your library is kept in the app's data folder (on a Mac, `~/Library/Application Support/com.somethingbeatz.lectern`). Add your Claude API key from **Settings** in the app.
+Your library is kept in the app's data folder (on a Mac, `~/Library/Application Support/com.somethingbeatz.lectern`). Connect an AI service from **Settings** in the app.
 
 **Making a release:** push a version tag, e.g. `git tag v0.2.0 && git push origin v0.2.0`. The *Desktop apps* workflow builds all four installers (about 15–20 minutes) and attaches them to a draft release, which you then publish. You can also start it by hand from the Actions tab.
 
@@ -56,7 +56,7 @@ mkdir lectern && cd lectern
 # Copy docker-compose.yml from the repo here (the repo is private, so download it from GitHub while signed in).
 cat > .env <<'EOF'
 LECTERN_IMAGE=ghcr.io/somethingbeatz/lectern:latest
-ANTHROPIC_API_KEY=sk-ant-...
+ANTHROPIC_API_KEY=sk-ant-...   # or GEMINI_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY
 APP_PASSWORD=choose-a-password
 EOF
 
@@ -79,7 +79,9 @@ All settings are environment variables, usually set in `.env`:
 
 | Variable | Purpose |
 |---|---|
-| `ANTHROPIC_API_KEY` | Claude API key. Can also be added from **Settings** in the app, which saves it in the data volume. |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` | API keys for each service. Keys can also be added from **Settings** in the app, which saves them in the data volume. |
+| `LECTERN_CUSTOM_API_KEY`, `LECTERN_CUSTOM_BASE_URL` | Any OpenAI-compatible service, e.g. `https://api.groq.com/openai/v1`. |
+| `LECTERN_PROVIDER`, `LECTERN_MODEL` | Which service to use (`anthropic`, `openai`, `gemini`, `openrouter`, `custom`) and which model. Claude has a default model; the others need a model, either here or chosen in Settings. |
 | `APP_PASSWORD` | If set, the browser asks for this password (any username). **Set this whenever the app is reachable from the internet.** Anyone who can open the app can use your API key. |
 | `LECTERN_PORT` | Host port (default `8000`). |
 | `LECTERN_IMAGE` | Image to run (default `ghcr.io/somethingbeatz/lectern:latest`). |
@@ -113,7 +115,7 @@ cd desktop && cargo tauri dev                     # desktop app
 cd desktop && cargo tauri build                   # installer for this computer
 ```
 
-Put `ANTHROPIC_API_KEY=...` in a `.env` file, or add the key from Settings in the app.
+Put an API key (e.g. `GEMINI_API_KEY=...`) in a `.env` file, or connect a service from Settings in the app.
 
 ---
 
@@ -124,6 +126,8 @@ crates/lectern-core/     the backend (library), served over HTTP by both apps
   src/lib.rs             routes, background conversion jobs, password / desktop-token gate
   src/convert.rs         pandoc (docx/tex/md → HTML + Markdown), PDF text extraction and splitting
   src/claude.rs          Claude API: PDF → Markdown/LaTeX transcription, study-assistant chat
+  src/openai.rs          the same for OpenAI-format services (OpenAI, Gemini, OpenRouter, custom)
+  src/settings.rs        which AI service is used, with a saved key and model for each
   src/storage.rs         the document library on disk
 crates/lectern-server/   self-hosted server binary (used by the Docker image)
 desktop/                 Tauri desktop app: starts the backend on 127.0.0.1 with a random
@@ -136,8 +140,8 @@ static/                  the interface, embedded into both binaries
 
 - **One backend, two shells.** The desktop app runs the same backend as the server, privately: it listens only on 127.0.0.1 and accepts requests only from its own window, which is given a random token at startup.
 - **Word and LaTeX** are converted by [pandoc](https://pandoc.org), which the desktop app bundles and the Docker image installs. Word equations become LaTeX, which KaTeX renders.
-- **PDFs** are imported straight away as plain text. With an API key, Claude (`claude-opus-5-5`) then transcribes them in 8-page chunks into Markdown with LaTeX maths, and the reader switches to that version when it's ready. **Original PDF** shows the file itself for comparison.
-- **The assistant** gets the selected documents with each question. Converted documents are sent as text; PDFs not yet transcribed are sent as the PDF itself. Prompt caching keeps follow-up questions cheap.
+- **PDFs** are imported straight away as plain text. With an AI service connected, they are then transcribed into Markdown with LaTeX maths. Claude reads the PDF directly in 8-page chunks. Other services get each page as an image, so choose a model that reads images; free tiers are rate-limited, so Lectern waits and retries. The reader switches to the transcribed version when it's ready. **Original PDF** shows the file itself for comparison.
+- **The assistant** gets the selected documents with each question. Converted documents are sent as text; PDFs not yet transcribed are sent as the PDF itself to Claude, or as their extracted text to other services. With Claude, prompt caching keeps follow-up questions cheap.
 - **Read-aloud** uses the system's built-in voices. On macOS you can add higher-quality voices under System Settings → Accessibility → Spoken Content. On Linux the desktop app depends on WebKitGTK's speech support, which varies by distribution; if it's silent, use the web version in Chrome or Firefox.
 
 ### Limits

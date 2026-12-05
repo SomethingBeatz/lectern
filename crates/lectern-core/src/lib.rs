@@ -1,8 +1,10 @@
-//! Lectern backend: document library, conversion, Claude features and the web UI,
+//! Lectern backend: document library, conversion, AI features and the web UI,
 //! served over HTTP. Used by both the self-hosted server and the desktop app.
 
 pub mod claude;
 pub mod convert;
+pub mod openai;
+pub mod settings;
 pub mod storage;
 
 use std::path::PathBuf;
@@ -27,6 +29,8 @@ use tokio::sync::RwLock;
 
 use claude::{ApiError, Chunk, Claude, DocInput};
 use convert::Pandoc;
+use openai::OpenAi;
+use settings::{Active, AiSettings, Kind, PROVIDERS};
 use storage::{Library, Meta, Progress};
 
 const PAGES_PER_CHUNK: usize = 8;
@@ -42,16 +46,16 @@ pub struct Config {
     pub password: Option<String>,
     /// Desktop app: require this random token, handed over once in the URL, then a cookie.
     pub local_token: Option<String>,
-    /// API key from the environment; a key saved in Settings takes precedence.
-    pub api_key: Option<String>,
 }
 
 pub struct AppState {
     lib: Library,
     pandoc: Pandoc,
     claude: Claude,
-    key: RwLock<Option<String>>,
-    settings_file: PathBuf,
+    openai: OpenAi,
+    /// AI service settings (keys from Settings, or environment variables when self-hosting).
+    ai: RwLock<AiSettings>,
+    data_dir: PathBuf,
     password: Option<String>,
     local_token: Option<String>,
 }
@@ -72,17 +76,13 @@ pub fn kind_for(ext: &str) -> Option<&'static str> {
 impl AppState {
     pub fn new(cfg: Config) -> Result<Shared> {
         std::fs::create_dir_all(&cfg.data_dir)?;
-        let settings_file = cfg.data_dir.join("settings.env");
-        let saved_key = dotenvy::from_path_iter(&settings_file)
-            .ok()
-            .and_then(|it| it.flatten().find(|(k, _)| k == "ANTHROPIC_API_KEY").map(|(_, v)| v));
-        let key = saved_key.or(cfg.api_key).filter(|k| !k.trim().is_empty());
         let state = Arc::new(AppState {
             lib: Library::open(cfg.data_dir.join("library"))?,
             pandoc: Pandoc::new(&cfg.data_dir)?,
             claude: Claude::new(),
-            key: RwLock::new(key),
-            settings_file,
+            openai: OpenAi::new(),
+            ai: RwLock::new(AiSettings::load(&cfg.data_dir)),
+            data_dir: cfg.data_dir,
             password: cfg.password.filter(|p| !p.is_empty()),
             local_token: cfg.local_token,
         });
@@ -92,8 +92,9 @@ impl AppState {
         Ok(state)
     }
 
-    async fn api_key(&self) -> Option<String> {
-        self.key.read().await.clone()
+    /// The AI service currently selected, if it's fully set up.
+    async fn active_ai(&self) -> Option<Active> {
+        self.ai.read().await.active()
     }
 }
 
@@ -104,7 +105,8 @@ pub fn router(state: Shared) -> Router {
         .route("/static/{*path}", get(static_file))
         .route("/healthz", get(|| async { Json(json!({"ok": true})) }))
         .route("/api/status", get(status))
-        .route("/api/settings", post(save_settings))
+        .route("/api/settings", get(get_settings).post(save_settings))
+        .route("/api/settings/models", post(list_models))
         .route("/api/docs", get(list_docs).post(upload))
         .route("/api/docs/{id}", get(get_doc).patch(rename).delete(delete_doc))
         .route("/api/docs/{id}/original", get(get_original))
@@ -271,7 +273,7 @@ async fn convert_doc(st: &Shared, id: &str) -> Result<()> {
             m.source = Some("pdf-text".into());
             m.pages = pages;
         })?;
-        if st.api_key().await.is_some() {
+        if st.active_ai().await.is_some() {
             enhance_job(st.clone(), id.to_string()).await;
         }
     } else {
@@ -288,7 +290,7 @@ async fn convert_doc(st: &Shared, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Re-read a PDF with Claude so its maths becomes real LaTeX.
+/// Re-read a PDF with the AI service so its maths becomes real LaTeX.
 async fn enhance_job(st: Shared, id: String) {
     if let Err(e) = enhance_doc(&st, &id).await {
         let _ = st.lib.update(&id, |m| {
@@ -298,47 +300,85 @@ async fn enhance_job(st: Shared, id: String) {
     }
 }
 
+/// A piece of the PDF to transcribe: pages `first..=last` as a PDF (Claude) or a page image.
+struct Piece {
+    first: usize,
+    last: usize,
+    data: Vec<u8>,
+}
+
 async fn enhance_doc(st: &Shared, id: &str) -> Result<()> {
-    let key = st.api_key().await.ok_or_else(|| anyhow::anyhow!("no API key"))?;
+    let ai = st.active_ai().await.ok_or_else(|| anyhow::anyhow!("no AI service is set up"))?;
     let meta = st.lib.read(id)?;
     let dir = st.lib.dir(id).ok_or_else(|| anyhow::anyhow!("missing"))?;
     let bytes = tokio::fs::read(dir.join(&meta.file)).await?;
-    let chunks = tokio::task::spawn_blocking(move || convert::pdf_chunks(&bytes, PAGES_PER_CHUNK)).await??;
-    let total = chunks.len();
     st.lib.update(id, |m| {
         m.enhancing = true;
-        m.progress = Some(Progress { done: 0, total });
+        m.progress = Some(Progress::default());
         m.enhance_error = None;
     })?;
+    // Claude reads PDFs directly, 8 pages per request. Other services get one page image
+    // per request, fewer at a time because free tiers rate-limit.
+    let (pieces, parallel) = tokio::task::spawn_blocking({
+        let kind = ai.kind;
+        move || -> Result<(Vec<Piece>, usize)> {
+            Ok(match kind {
+                Kind::Anthropic => (
+                    convert::pdf_chunks(&bytes, PAGES_PER_CHUNK)?
+                        .into_iter()
+                        .map(|(first, last, data)| Piece { first, last, data })
+                        .collect(),
+                    4,
+                ),
+                Kind::OpenAiCompatible => (
+                    convert::pdf_page_pngs(&bytes)?
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, data)| Piece { first: i + 1, last: i + 1, data })
+                        .collect(),
+                    2,
+                ),
+            })
+        }
+    })
+    .await??;
+    let total = pieces.len();
+    st.lib.update(id, |m| m.progress = Some(Progress { done: 0, total }))?;
 
     let done = Arc::new(AtomicUsize::new(0));
     // (first_page, last_page, transcription or error), in page order.
-    let results: Vec<(usize, usize, Result<String, ApiError>)> = futures::stream::iter(chunks)
-        .map(|(first, last, pdf)| {
-            let (st, key, done, id) = (st.clone(), key.clone(), done.clone(), id.to_string());
+    let results: Vec<(usize, usize, Result<String, ApiError>)> = futures::stream::iter(pieces)
+        .map(|piece| {
+            let (st, ai, done, id) = (st.clone(), ai.clone(), done.clone(), id.to_string());
             async move {
-                let r = st.claude.transcribe_pdf(&key, &pdf, first, last).await;
+                let r = match ai.kind {
+                    Kind::Anthropic => st.claude.transcribe_pdf(&ai.api_key, &ai.model, &piece.data, piece.first, piece.last).await,
+                    Kind::OpenAiCompatible => st.openai.transcribe_page(&ai, &piece.data, piece.first).await,
+                };
                 let n = done.fetch_add(1, Ordering::SeqCst) + 1;
                 let _ = st.lib.update(&id, |m| m.progress = Some(Progress { done: n, total }));
-                (first, last, r)
+                (piece.first, piece.last, r)
             }
         })
-        .buffered(4) // at most 4 requests at once; keeps page order
+        .buffered(parallel) // keeps page order
         .collect()
         .await;
 
+    let page_label = |a: usize, b: usize| if a == b { format!("page {a}") } else { format!("pages {a}–{b}") };
     let failures: Vec<String> = results
         .iter()
-        .filter_map(|(first, last, r)| r.as_ref().err().map(|e| format!("pages {first}–{last}: {e}")))
+        .filter_map(|(first, last, r)| r.as_ref().err().map(|e| format!("{}: {e}", page_label(*first, *last))))
         .collect();
     if failures.len() == results.len() {
-        anyhow::bail!(failures.first().cloned().unwrap_or_else(|| "transcription failed".into()));
+        // Every request failed the same way most of the time; show one clear reason.
+        let reason = results.iter().find_map(|(_, _, r)| r.as_ref().err()).map(|e| e.to_string());
+        anyhow::bail!(reason.unwrap_or_else(|| "transcription failed".into()));
     }
     let md = results
         .iter()
         .map(|(first, last, r)| match r {
-            Ok(text) => text.clone(),
-            Err(_) => format!("[[PAGE {first}]]\n\n*[Pages {first}–{last} could not be transcribed.]*"),
+            Ok(text) => strip_code_fence(text),
+            Err(_) => format!("[[PAGE {first}]]\n\n*[{} could not be transcribed.]*", page_label(*first, *last)),
         })
         .collect::<Vec<_>>()
         .join("\n\n");
@@ -355,31 +395,120 @@ async fn enhance_doc(st: &Shared, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Some models wrap their whole answer in ```markdown … ```; unwrap it.
+fn strip_code_fence(text: &str) -> String {
+    let t = text.trim();
+    if let Some(rest) = t.strip_prefix("```") {
+        if let Some(body) = rest.strip_suffix("```") {
+            return body.split_once('\n').map(|(_, b)| b).unwrap_or(body).trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
 // ------------------------------------------------------------------ API handlers
 
 async fn status(State(st): State<Shared>) -> Json<serde_json::Value> {
-    Json(json!({"ai": st.api_key().await.is_some(), "model": claude::MODEL}))
+    Json(match st.active_ai().await {
+        Some(a) => json!({"ai": true, "provider": a.id, "provider_label": a.label, "model": a.model}),
+        None => json!({"ai": false}),
+    })
+}
+
+/// Services, whether each has a key saved, and the chosen model. Keys are never returned.
+async fn get_settings(State(st): State<Shared>) -> Json<serde_json::Value> {
+    let ai = st.ai.read().await;
+    let providers: Vec<_> = PROVIDERS
+        .iter()
+        .map(|p| {
+            let saved = ai.providers.get(p.id).cloned().unwrap_or_default();
+            json!({
+                "id": p.id, "label": p.label, "note": p.note, "key_url": p.key_url,
+                "needs_base_url": p.base_url.is_none(),
+                "has_key": saved.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
+                "model": saved.model.or(p.default_model.map(str::to_string)),
+                "base_url": saved.base_url,
+                "ready": ai.resolve(p.id).is_some(),
+            })
+        })
+        .collect();
+    Json(json!({"active": ai.active, "providers": providers}))
 }
 
 #[derive(Deserialize)]
-struct Settings {
-    api_key: String,
+struct ProviderForm {
+    provider: String,
+    /// Omitted or empty: keep the saved key.
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
-async fn save_settings(State(st): State<Shared>, Json(s): Json<Settings>) -> ApiResult<Json<serde_json::Value>> {
-    let key = s.api_key.trim().to_string();
-    st.claude.check_key(&key).await.map_err(|e| match e {
+/// Combine what the form sent with what's saved, giving request details to test with.
+async fn form_to_active(st: &Shared, f: &ProviderForm, need_model: bool) -> ApiResult<Active> {
+    let info = settings::provider(&f.provider).ok_or_else(|| bad("Unknown AI service."))?;
+    let mut ai = st.ai.read().await.clone();
+    let entry = ai.providers.entry(info.id.into()).or_default();
+    if let Some(k) = f.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        entry.api_key = Some(k.to_string());
+    }
+    if let Some(u) = f.base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            return Err(bad("The address must start with http:// or https://"));
+        }
+        entry.base_url = Some(u.to_string());
+    }
+    // A placeholder model lets us list models before one is chosen.
+    let placeholder = !need_model && entry.model.is_none() && info.default_model.is_none();
+    if let Some(m) = f.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        entry.model = Some(m.to_string());
+    } else if placeholder {
+        entry.model = Some("-".into());
+    }
+    if entry.api_key.is_none() {
+        return Err(bad("Enter an API key."));
+    }
+    if info.base_url.is_none() && entry.base_url.is_none() {
+        return Err(bad("Enter the service's API address, e.g. https://api.example.com/v1"));
+    }
+    ai.resolve(info.id).ok_or_else(|| bad("Choose a model."))
+}
+
+async fn fetch_models(st: &Shared, a: &Active) -> ApiResult<Vec<openai::ModelInfo>> {
+    let r = match a.kind {
+        Kind::Anthropic => st.claude.list_models(&a.api_key).await,
+        Kind::OpenAiCompatible => st.openai.list_models(a).await,
+    };
+    r.map_err(|e| match e {
         ApiError::Auth => bad("That API key was not accepted."),
         other => bad(other.to_string()),
-    })?;
-    std::fs::write(&st.settings_file, format!("ANTHROPIC_API_KEY={key}\n")).map_err(anyhow::Error::from)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&st.settings_file, std::fs::Permissions::from_mode(0o600));
+    })
+}
+
+/// Check the key and list the models it can use.
+async fn list_models(State(st): State<Shared>, Json(f): Json<ProviderForm>) -> ApiResult<Json<serde_json::Value>> {
+    let a = form_to_active(&st, &f, false).await?;
+    let models = fetch_models(&st, &a).await?;
+    Ok(Json(json!({"models": models})))
+}
+
+/// Save a service's key/model/address and make it the active one.
+async fn save_settings(State(st): State<Shared>, Json(f): Json<ProviderForm>) -> ApiResult<Json<serde_json::Value>> {
+    let a = form_to_active(&st, &f, true).await?;
+    fetch_models(&st, &a).await?; // proves the key and address work
+    let mut ai = st.ai.write().await;
+    let entry = ai.providers.entry(a.id.into()).or_default();
+    entry.api_key = Some(a.api_key.clone());
+    entry.model = Some(a.model.clone());
+    if settings::provider(a.id).is_some_and(|p| p.base_url.is_none()) {
+        entry.base_url = Some(a.base_url.clone());
     }
-    *st.key.write().await = Some(key);
-    Ok(Json(json!({"ai": true})))
+    ai.active = Some(a.id.to_string());
+    ai.save(&st.data_dir)?;
+    Ok(Json(json!({"ai": true, "provider": a.id, "provider_label": a.label, "model": a.model})))
 }
 
 async fn list_docs(State(st): State<Shared>) -> Json<Vec<Meta>> {
@@ -479,8 +608,8 @@ async fn start_enhance(State(st): State<Shared>, Path(id): Path<String>) -> ApiR
     if meta.kind != "pdf" {
         return Err(bad("Only PDFs need AI maths transcription."));
     }
-    if st.api_key().await.is_none() {
-        return Err(bad("Add a Claude API key in Settings first."));
+    if st.active_ai().await.is_none() {
+        return Err(bad("Connect an AI service in Settings first."));
     }
     if meta.enhancing {
         return Ok(Json(meta));
@@ -523,10 +652,10 @@ struct ChatRequest {
 }
 
 async fn chat(State(st): State<Shared>, Json(req): Json<ChatRequest>) -> ApiResult<Response> {
-    let key = st
-        .api_key()
+    let ai = st
+        .active_ai()
         .await
-        .ok_or_else(|| bad("Add a Claude API key in Settings to use the study assistant."))?;
+        .ok_or_else(|| bad("Connect an AI service in Settings to use the study assistant."))?;
     let mut docs = Vec::new();
     for id in &req.doc_ids {
         let dir = st.lib.dir(id).ok_or_else(not_found)?;
@@ -534,10 +663,15 @@ async fn chat(State(st): State<Shared>, Json(req): Json<ChatRequest>) -> ApiResu
         if meta.status != "ready" {
             continue;
         }
-        // PDFs not yet transcribed go to Claude as the original PDF, which it reads natively.
+        // PDFs not yet transcribed: Claude reads the original PDF; other services get its text.
         if meta.kind == "pdf" && meta.source.as_deref() != Some("ai") {
-            let bytes = std::fs::read(dir.join(&meta.file)).map_err(anyhow::Error::from)?;
-            docs.push(DocInput::Pdf { name: meta.name, bytes });
+            let text = std::fs::read_to_string(dir.join("content.md")).unwrap_or_default();
+            let bytes = if ai.kind == Kind::Anthropic {
+                std::fs::read(dir.join(&meta.file)).map_err(anyhow::Error::from)?
+            } else {
+                Vec::new()
+            };
+            docs.push(DocInput::Pdf { name: meta.name, bytes, text });
         } else {
             let markdown = std::fs::read_to_string(dir.join("content.md")).unwrap_or_default();
             docs.push(DocInput::Text { name: meta.name, markdown });
@@ -551,7 +685,11 @@ async fn chat(State(st): State<Shared>, Json(req): Json<ChatRequest>) -> ApiResu
         .collect();
 
     let ev = |v: serde_json::Value| Ok::<_, std::convert::Infallible>(Event::default().data(v.to_string()));
-    let events = match st.claude.chat(&key, docs, history).await {
+    let stream = match ai.kind {
+        Kind::Anthropic => st.claude.chat(&ai.api_key, &ai.model, docs, history).await.map(|s| s.boxed()),
+        Kind::OpenAiCompatible => st.openai.chat(&ai, docs, history).await.map(|s| s.boxed()),
+    };
+    let events = match stream {
         Ok(stream) => stream
             .map(move |item| match item {
                 Ok(Chunk::Text(t)) => ev(json!({"type": "text", "text": t})),
@@ -577,7 +715,6 @@ mod tests {
                 data_dir: dir,
                 password: password.map(str::to_string),
                 local_token: token.map(str::to_string),
-                api_key: None,
             })
             .unwrap(),
         )

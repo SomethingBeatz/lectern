@@ -1,7 +1,8 @@
 //! Self-hosted Lectern server (used by the Docker image).
 //!
 //! Environment: HOST (default 127.0.0.1), PORT (8000), DATA_DIR (./data),
-//! ANTHROPIC_API_KEY, APP_PASSWORD, PANDOC_PATH.
+//! APP_PASSWORD, PANDOC_PATH, and AI keys (ANTHROPIC_API_KEY, OPENAI_API_KEY,
+//! GEMINI_API_KEY, OPENROUTER_API_KEY, LECTERN_CUSTOM_*, LECTERN_PROVIDER, LECTERN_MODEL).
 
 use std::path::PathBuf;
 
@@ -43,7 +44,6 @@ async fn main() -> anyhow::Result<()> {
         data_dir,
         password: var("APP_PASSWORD"),
         local_token: None,
-        api_key: var("ANTHROPIC_API_KEY"),
     })?;
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

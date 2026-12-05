@@ -12,6 +12,8 @@ const API: &str = "https://api.anthropic.com/v1";
 const VERSION: &str = "2026-10-21";
 /// On a safety-classifier refusal, the API re-runs the request on a fallback model.
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+/// Models that accept `fallbacks: "default"`.
+const FALLBACK_MODELS: &[&str] = &["claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"];
 
 #[derive(Debug, Clone)]
 pub enum ApiError {
@@ -19,17 +21,19 @@ pub enum ApiError {
     RateLimited,
     Connection,
     Refused,
+    NoVision,
     Other(String),
 }
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ApiError::Auth => write!(f, "Your Claude API key was rejected. Update it in Settings."),
-            ApiError::RateLimited => write!(f, "Rate limited by the Claude API. Wait a moment and try again."),
-            ApiError::Connection => write!(f, "Couldn't reach the Claude API. Check your internet connection."),
+            ApiError::Auth => write!(f, "Your API key was rejected. Update it in Settings."),
+            ApiError::RateLimited => write!(f, "The AI service is rate-limiting requests (free tiers allow only a few per minute). Wait a moment and try again."),
+            ApiError::Connection => write!(f, "Couldn't reach the AI service. Check your internet connection and the address in Settings."),
             ApiError::Refused => write!(f, "The assistant declined to answer that request."),
-            ApiError::Other(m) => write!(f, "Claude API error: {m}"),
+            ApiError::NoVision => write!(f, "This model can't read images of pages. Choose a model that supports images (vision) in Settings."),
+            ApiError::Other(m) => write!(f, "AI service error: {m}"),
         }
     }
 }
@@ -78,14 +82,30 @@ impl Claude {
         }
     }
 
-    /// Validate a key with a cheap Models API call.
-    pub async fn check_key(&self, key: &str) -> Result<(), ApiError> {
+    /// List Claude models (also validates the key).
+    pub async fn list_models(&self, key: &str) -> Result<Vec<crate::openai::ModelInfo>, ApiError> {
         let resp = self
-            .req(key, reqwest::Method::GET, &format!("/models/{MODEL}"))
+            .req(key, reqwest::Method::GET, "/models?limit=100")
             .send()
             .await
             .map_err(|_| ApiError::Connection)?;
-        if resp.status().is_success() { Ok(()) } else { Err(Self::error_from(resp).await) }
+        if !resp.status().is_success() {
+            return Err(Self::error_from(resp).await);
+        }
+        let body: Value = resp.json().await.map_err(|e| ApiError::Other(e.to_string()))?;
+        let mut models: Vec<_> = body["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let id = m["id"].as_str()?.to_string();
+                let name = m["display_name"].as_str().unwrap_or(&id).to_string();
+                Some(crate::openai::ModelInfo { id, name, free: false, vision: Some(true) })
+            })
+            .collect();
+        // Recommended model first.
+        models.sort_by_key(|m| m.id != MODEL);
+        Ok(models)
     }
 
     /// Stream a Messages request, yielding text as it arrives. Ends with an error item on
@@ -93,18 +113,17 @@ impl Claude {
     pub async fn stream(
         &self,
         key: &str,
+        model: &str,
         mut body: Value,
     ) -> Result<impl Stream<Item = Result<Chunk, ApiError>> + Send + 'static, ApiError> {
-        body["model"] = json!(MODEL);
+        body["model"] = json!(model);
         body["stream"] = json!(true);
-        body["fallbacks"] = json!("default");
-        let resp = self
-            .req(key, reqwest::Method::POST, "/messages")
-            .header("anthropic-beta", FALLBACK_BETA)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| ApiError::Connection)?;
+        let mut req = self.req(key, reqwest::Method::POST, "/messages");
+        if FALLBACK_MODELS.contains(&model) {
+            body["fallbacks"] = json!("default");
+            req = req.header("anthropic-beta", FALLBACK_BETA);
+        }
+        let resp = req.json(&body).send().await.map_err(|_| ApiError::Connection)?;
         if !resp.status().is_success() {
             return Err(Self::error_from(resp).await);
         }
@@ -135,7 +154,7 @@ impl Claude {
         }))
     }
 
-    pub async fn transcribe_pdf(&self, key: &str, pdf: &[u8], first: usize, last: usize) -> Result<String, ApiError> {
+    pub async fn transcribe_pdf(&self, key: &str, model: &str, pdf: &[u8], first: usize, last: usize) -> Result<String, ApiError> {
         let body = json!({
             "max_tokens": 64000,
             "system": TRANSCRIBE_SYSTEM,
@@ -148,7 +167,7 @@ impl Claude {
                 ]
             }]
         });
-        let mut stream = Box::pin(self.stream(key, body).await?);
+        let mut stream = Box::pin(self.stream(key, model, body).await?);
         let mut text = String::new();
         while let Some(item) = stream.next().await {
             match item? {
@@ -162,13 +181,14 @@ impl Claude {
     pub async fn chat(
         &self,
         key: &str,
+        model: &str,
         docs: Vec<DocInput>,
         history: Vec<(String, String)>,
     ) -> Result<impl Stream<Item = Result<Chunk, ApiError>> + Send + 'static, ApiError> {
         let mut blocks: Vec<Value> = docs
             .into_iter()
             .map(|d| match d {
-                DocInput::Pdf { name, bytes } => json!({
+                DocInput::Pdf { name, bytes, .. } => json!({
                     "type": "document", "title": name,
                     "source": {"type": "base64", "media_type": "application/pdf", "data": B64.encode(bytes)}
                 }),
@@ -201,16 +221,17 @@ impl Claude {
             "cache_control": {"type": "ephemeral"},
             "messages": messages,
         });
-        self.stream(key, body).await
+        self.stream(key, model, body).await
     }
 }
 
 pub enum DocInput {
-    Pdf { name: String, bytes: Vec<u8> },
+    /// An untranscribed PDF: Claude reads `bytes`; other services get the extracted `text`.
+    Pdf { name: String, bytes: Vec<u8>, text: String },
     Text { name: String, markdown: String },
 }
 
-const TRANSCRIBE_SYSTEM: &str = r#"You transcribe PDF pages from educational material into Markdown so they can be displayed and read aloud.
+pub const TRANSCRIBE_SYSTEM: &str = r#"You transcribe PDF pages from educational material into Markdown so they can be displayed and read aloud.
 
 Rules:
 - Reproduce the text faithfully and completely, in reading order. Do not summarise, correct or add commentary.
@@ -219,9 +240,10 @@ Rules:
 - For figures or diagrams, write a short description in italics, e.g. *[Figure: graph of y = x^2 with its vertex at the origin]*.
 - Drop running headers, footers and page numbers.
 - At the start of each page write a line containing only [[PAGE n]], where n is the page number you are told.
+- Do not wrap the output in a code block.
 - Output only the transcription."#;
 
-const TUTOR_SYSTEM: &str = r#"You are a patient, encouraging study assistant inside a document reader used by students and teachers.
+pub const TUTOR_SYSTEM: &str = r#"You are a patient, encouraging study assistant inside a document reader used by students and teachers.
 
 The student has opened one or more documents, given to you inside <document> tags (or as attached PDFs). Ground your answers in them and say which document or section you are drawing on. If something isn't covered by the documents, say so, then help from general knowledge.
 
