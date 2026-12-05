@@ -35,7 +35,15 @@ The apps aren't code-signed yet, so the first launch shows a warning:
 
 Your library is kept in the app's data folder (on a Mac, `~/Library/Application Support/com.somethingbeatz.lectern`). Connect an AI service from **Settings** in the app.
 
-**Making a release:** push a version tag, e.g. `git tag v0.2.0 && git push origin v0.2.0`. The *Desktop apps* workflow builds all four installers (about 15–20 minutes) and attaches them to a draft release, which you then publish. You can also start it by hand from the Actions tab.
+**Updates:** the app checks for a new version when it opens (and twice a day while it stays open). If there is one, it asks before installing, then restarts. Updates are downloaded from this repository's Releases and are signed, and the app refuses any update that isn't signed with the project's key. On Linux, only the AppImage updates itself; the `.deb` and `.rpm` are updated by installing the new package.
+
+**Making a release:**
+1. Bump the version in `desktop/tauri.conf.json` and `desktop/Cargo.toml`, e.g. to `0.2.1`.
+2. Push a matching tag, e.g. `git tag v0.2.1 && git push origin v0.2.1`.
+
+The *Desktop apps* workflow builds all four installers (about 15–20 minutes), signs the updates, and publishes the release once they're all done. Installed apps then offer the update. Starting the workflow by hand from the Actions tab makes a draft test build instead. Installed apps don't see drafts.
+
+The update-signing key is in the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, and in `~/.tauri/lectern.key` on the computer that made it. Keep a backup of the key: without it, installed apps can't be updated and everyone would need to reinstall.
 
 ---
 
@@ -114,6 +122,10 @@ cargo install tauri-cli --version "^2" --locked   # once
 cd desktop && cargo tauri dev                     # desktop app
 cd desktop && cargo tauri build                   # installer for this computer
 ```
+
+`cargo tauri build` signs the update bundle, so it needs the signing key:
+`export TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/lectern.key)" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(cat ~/.tauri/lectern.key.password)"`.
+Without the key, build only the installer with `cargo tauri build --no-sign -c '{"bundle":{"createUpdaterArtifacts":false}}'`.
 
 Put an API key (e.g. `GEMINI_API_KEY=...`) in a `.env` file, or connect a service from Settings in the app.
 

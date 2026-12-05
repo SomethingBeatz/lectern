@@ -18,7 +18,9 @@
     "category": "Education",
     "shortDescription": "Study reader for PDFs, Word and LaTeX",
     "longDescription": "Read PDFs, Word documents and LaTeX with properly rendered maths, have them read aloud (equations included), and ask an AI study assistant about them.",
-    "externalBin": ["binaries/pandoc"],
+    "externalBin": [
+      "binaries/pandoc"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -33,6 +35,15 @@
       "deb": {
         "depends": []
       }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ5M0Y1NDZBMDZBMTBFMDAKUldRQURxRUdhbFEvMlFBU01ILzZ4VGhDbFdkVW9TRFdOcXd2SkZHKzZtdm91Nk5YcnY1ZUk1bEEK",
+      "endpoints": [
+        "https://github.com/SomethingBeatz/lectern/releases/latest/download/latest.json"
+      ]
     }
   }
 }
