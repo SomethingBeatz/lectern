@@ -13,11 +13,21 @@ use serde_json::{Value, json};
 use crate::claude::{ApiError, Chunk, DocInput, TRANSCRIBE_SYSTEM, TUTOR_SYSTEM};
 use crate::settings::Active;
 
+/// Whether using a model costs money, as far as Lectern can tell.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Price {
+    Free,
+    Paid,
+    /// The service doesn't say.
+    Unknown,
+}
+
 #[derive(Serialize)]
 pub struct ModelInfo {
     pub id: String,
     pub name: String,
-    pub free: bool,
+    pub price: Price,
     /// `Some(true)` if the service says the model reads images, `None` if it doesn't say.
     pub vision: Option<bool>,
 }
@@ -39,6 +49,30 @@ fn is_chat_model(id: &str) -> bool {
     !["embedding", "tts", "whisper", "dall-e", "moderation", "transcribe", "realtime", "audio", "image-", "search", "davinci", "babbage", "aqa", "imagen", "veo", "-live"]
         .iter()
         .any(|bad| id.contains(bad))
+}
+
+/// Is a price field zero? OpenRouter sends strings like "0" or "0.0000".
+fn zero(v: &Value) -> Option<bool> {
+    let n = v.as_f64().or_else(|| v.as_str()?.parse().ok())?;
+    Some(n == 0.0)
+}
+
+/// Work out the price of a model from what the service lists, or what's known about the service.
+fn price_of(provider: &str, id: &str, m: &Value) -> Price {
+    let p = &m["pricing"];
+    if id.ends_with(":free") {
+        return Price::Free;
+    }
+    if let (Some(a), Some(b)) = (zero(&p["prompt"]), zero(&p["completion"])) {
+        return if a && b { Price::Free } else { Price::Paid };
+    }
+    let lower = id.to_lowercase();
+    match provider {
+        "openai" => Price::Paid,
+        // Google's free tier covers Flash, Flash-Lite and Gemma; Pro has moved in and out of it.
+        "gemini" if lower.contains("flash") || lower.contains("gemma") => Price::Free,
+        _ => Price::Unknown,
+    }
 }
 
 impl OpenAi {
@@ -91,15 +125,14 @@ impl OpenAi {
                     return None;
                 }
                 let name = m["name"].as_str().filter(|n| !n.starts_with("models/")).unwrap_or(&id).to_string();
-                let free = id.ends_with(":free")
-                    || (m["pricing"]["prompt"].as_str() == Some("0") && m["pricing"]["completion"].as_str() == Some("0"));
+                let price = price_of(a.id, &id, m);
                 let vision = m["architecture"]["input_modalities"]
                     .as_array()
                     .map(|mods| mods.iter().any(|x| x == "image"));
-                Some(ModelInfo { id, name, free, vision })
+                Some(ModelInfo { id, name, price, vision })
             })
             .collect();
-        models.sort_by(|x, y| y.free.cmp(&x.free).then(x.name.to_lowercase().cmp(&y.name.to_lowercase())));
+        models.sort_by(|x, y| x.price.cmp(&y.price).then(x.name.to_lowercase().cmp(&y.name.to_lowercase())));
         models.dedup_by(|x, y| x.id == y.id);
         Ok(models)
     }
@@ -220,5 +253,18 @@ mod tests {
         assert!(!is_chat_model("text-embedding-3-large"));
         assert!(!is_chat_model("whisper-1"));
         assert!(!is_chat_model("tts-1-hd"));
+    }
+
+    #[test]
+    fn works_out_which_models_are_free() {
+        let none = Value::Null;
+        let priced = |a: &str, b: &str| json!({"pricing": {"prompt": a, "completion": b}});
+        assert_eq!(price_of("openrouter", "x/y:free", &none), Price::Free);
+        assert_eq!(price_of("openrouter", "x/y", &priced("0.0000", "0")), Price::Free);
+        assert_eq!(price_of("openrouter", "x/y", &priced("0.000003", "0.000015")), Price::Paid);
+        assert_eq!(price_of("openai", "gpt-example", &none), Price::Paid);
+        assert_eq!(price_of("gemini", "gemini-flash-lite-example", &none), Price::Free);
+        assert_eq!(price_of("gemini", "gemini-pro-example", &none), Price::Unknown);
+        assert_eq!(price_of("custom", "some-model", &none), Price::Unknown);
     }
 }

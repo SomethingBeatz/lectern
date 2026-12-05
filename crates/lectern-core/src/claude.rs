@@ -100,7 +100,7 @@ impl Claude {
             .filter_map(|m| {
                 let id = m["id"].as_str()?.to_string();
                 let name = m["display_name"].as_str().unwrap_or(&id).to_string();
-                Some(crate::openai::ModelInfo { id, name, free: false, vision: Some(true) })
+                Some(crate::openai::ModelInfo { id, name, price: crate::openai::Price::Paid, vision: Some(true) })
             })
             .collect();
         // Recommended model first.

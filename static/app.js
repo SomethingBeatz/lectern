@@ -592,15 +592,22 @@ function formBody() {
     model: (sel === "__other" ? $("#ai-model-other").value.trim() : sel) || null,
   };
 }
+const PRICE_GROUPS = { free: "Free", paid: "Paid", unknown: "Price not listed" };
 function fillModels(list, chosen) {
   const sel = $("#ai-model");
   sel.innerHTML = "";
-  for (const m of list) {
-    const tags = [m.free && "free", m.vision === true && "reads images", m.vision === false && "text only"].filter(Boolean);
-    const o = new Option(tags.length ? `${m.name} (${tags.join(", ")})` : m.name, m.id);
-    sel.add(o);
+  const freeOnly = $("#free-only").checked;
+  const shown = freeOnly ? list.filter((m) => m.price === "free") : list;
+  const groups = {};
+  for (const m of shown) {
+    const tags = [m.price === "free" && "free", m.vision === true && "reads images", m.vision === false && "text only"].filter(Boolean);
+    const g = groups[m.price] || (groups[m.price] = sel.appendChild(Object.assign(document.createElement("optgroup"), { label: PRICE_GROUPS[m.price] })));
+    g.appendChild(new Option(tags.length ? `${m.name} (${tags.join(", ")})` : m.name, m.id));
   }
-  if (chosen && !list.some((m) => m.id === chosen)) sel.add(new Option(chosen, chosen), 0);
+  if (chosen && !shown.some((m) => m.id === chosen)) sel.add(new Option(chosen, chosen), 0);
+  const nFree = list.filter((m) => m.price === "free").length;
+  $("#free-count").textContent = list.length ? `(${nFree} of ${list.length})` : "";
+  list = shown;
   sel.add(new Option("Other (type a name)…", "__other"));
   sel.value = chosen || (list[0] ? list[0].id : "__other");
   onModelChange();
@@ -609,9 +616,14 @@ function onModelChange() {
   const p = currentProvider(); const id = $("#ai-model").value;
   $("#ai-model-other").hidden = id !== "__other";
   const m = (ai.models[p.id] || []).find((x) => x.id === id);
-  $("#model-help").textContent = p.id === "anthropic" ? ""
+  const cost = !m ? ""
+    : m.price === "free" ? (p.id === "gemini" ? "Free on Google's free tier, with daily limits. " : "Free to use, with rate limits. ")
+    : m.price === "paid" ? "Paid: charged per use. "
+    : "This service doesn't say whether this model is free. ";
+  const vision = p.id === "anthropic" ? ""
     : m && m.vision === false ? "This model can't read images, so it can chat but can't fix equations in PDFs."
     : "To fix equations in PDFs, choose a model that reads images.";
+  $("#model-help").textContent = cost + vision;
 }
 function showProvider() {
   const p = currentProvider();
@@ -647,13 +659,15 @@ async function openSettings() {
   } catch (e) { return toast(e.message); }
   const sel = $("#ai-provider");
   sel.innerHTML = "";
-  for (const p of ai.providers) sel.add(new Option(p.label + (p.ready ? " ✓" : ""), p.id));
+  const hasFree = { gemini: " · free tier", openrouter: " · free models" };
+  for (const p of ai.providers) sel.add(new Option(p.label + (hasFree[p.id] || "") + (p.ready ? " ✓" : ""), p.id));
   sel.value = ai.active || "anthropic";
   showProvider();
   $("#settings").showModal();
 }
 $("#ai-provider").onchange = showProvider;
 $("#ai-model").onchange = onModelChange;
+$("#free-only").onchange = () => { const p = currentProvider(); fillModels(ai.models[p.id] || [], $("#ai-model").value !== "__other" ? $("#ai-model").value : p.model); };
 $("#load-models").onclick = () => loadModels(false);
 $("#api-key").onchange = () => { if ($("#api-key").value.trim()) loadModels(true); };
 $("#settings-btn").onclick = $("#ai-locked-btn").onclick = openSettings;

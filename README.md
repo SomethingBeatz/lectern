@@ -8,7 +8,7 @@ A study reader for **PDFs, Word documents and LaTeX** that renders maths properl
 - **Study assistant.** Ask questions about one document or tick several to use them together. Quick actions: summarise, explain the equations, quiz me, flashcards, explain simply. Select a passage and press **Explain**. Answers render with LaTeX and can be read aloud too.
 - **Easy on the eyes.** Light and dark themes, adjustable text size, and a choice of serif, sans or Atkinson Hyperlegible fonts.
 
-Reading and read-aloud work without an API key. The assistant and PDF maths conversion need an API key from one of the supported services. Google Gemini has a free tier, and OpenRouter has free models. Claude gives the best results on maths-heavy PDFs.
+Reading and read-aloud work without an API key. The assistant and PDF maths conversion need an API key from one of the supported services. Google Gemini has a free tier, and OpenRouter has free models. In Settings, models are grouped into Free, Paid and Price not listed, and you can show only the free ones. Claude gives the best results on maths-heavy PDFs.
 
 Lectern comes in two forms that share the same interface and Rust backend:
 

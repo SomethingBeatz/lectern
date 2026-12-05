@@ -68,7 +68,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         key_url: "https://openrouter.ai/settings/keys",
         default_model: None,
         env_key: "OPENROUTER_API_KEY",
-        note: "One key for many models, including free ones (marked “free”).",
+        note: "One key for many models, including dozens of free ones.",
     },
     ProviderInfo {
         id: "custom",
