@@ -4,6 +4,7 @@
 pub mod claude;
 pub mod convert;
 pub mod openai;
+pub mod pdfmath;
 pub mod settings;
 pub mod storage;
 
@@ -260,17 +261,25 @@ async fn convert_doc(st: &Shared, id: &str) -> Result<()> {
     let src = dir.join(&meta.file);
     if meta.kind == "pdf" {
         let bytes = tokio::fs::read(&src).await?;
-        let (html, md, pages) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (st2, dir2) = (st.clone(), dir.clone());
+        let (html, md, pages, source) = tokio::task::spawn_blocking(move || -> Result<_> {
             let pages = convert::pdf_page_count(&bytes).ok();
+            // Equations rebuilt offline from the text layer, when the PDF has them.
+            if let Some(md) = convert::pdf_maths_markdown(&bytes) {
+                match st2.pandoc.markdown_to_html(&md, &dir2) {
+                    Ok(html) => return Ok((html, md, pages, "pdf-maths")),
+                    Err(e) => tracing::warn!("rebuilt maths couldn't be converted, using plain text: {e}"),
+                }
+            }
             let (html, md) = convert::pdf_text(&bytes)?;
-            Ok((html, md, pages))
+            Ok((html, md, pages, "pdf-text"))
         })
         .await??;
         std::fs::write(dir.join("content.html"), html)?;
         std::fs::write(dir.join("content.md"), md)?;
         st.lib.update(id, |m| {
             m.status = "ready".into();
-            m.source = Some("pdf-text".into());
+            m.source = Some(source.into());
             m.pages = pages;
         })?;
         if st.active_ai().await.is_some() {

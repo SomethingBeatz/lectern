@@ -3,7 +3,7 @@
 A study reader for **PDFs, Word documents and LaTeX** that renders maths properly, **reads documents aloud (equations included)**, and has an **AI study assistant**. Use Claude, OpenAI, Google Gemini, OpenRouter (which has free models) or any OpenAI-compatible service.
 
 - **Import many files at once.** Drag and drop PDFs, `.docx`, `.tex`, Markdown or text files into a library.
-- **Real maths everywhere.** Word equation-editor maths, typed LaTeX (`$x^2$`, `$$…$$`, `\(…\)`), and `.tex` files all render with KaTeX. Maths in PDFs is turned into LaTeX by AI, page by page.
+- **Real maths everywhere.** Word equation-editor maths, typed LaTeX (`$x^2$`, `$$…$$`, `\(…\)`), and `.tex` files all render with KaTeX. Maths in PDFs saved from Word is rebuilt as LaTeX offline. AI can transcribe any PDF, including scans.
 - **Read aloud.** Click any paragraph to start reading from there. Equations are spoken naturally ("x equals the fraction with numerator negative b plus or minus the square root of…") using Speech Rule Engine, with a *Precise* mode for exact structure. You can change the speed and voice, and highlight any text to hear just that part.
 - **Study assistant.** Ask questions about one document or tick several to use them together. Quick actions: summarise, explain the equations, quiz me, flashcards, explain simply. Select a passage and press **Explain**. Answers render with LaTeX and can be read aloud too.
 - **Easy on the eyes.** Light and dark themes, adjustable text size, and a choice of serif, sans or Atkinson Hyperlegible fonts.
@@ -140,6 +140,7 @@ crates/lectern-core/     the backend (library), served over HTTP by both apps
   src/claude.rs          Claude API: PDF → Markdown/LaTeX transcription, study-assistant chat
   src/openai.rs          the same for OpenAI-format services (OpenAI, Gemini, OpenRouter, custom)
   src/settings.rs        which AI service is used, with a saved key and model for each
+  src/pdfmath.rs         offline: rebuilds equations from a PDF's text layer as LaTeX
   src/storage.rs         the document library on disk
 crates/lectern-server/   self-hosted server binary (used by the Docker image)
 desktop/                 Tauri desktop app: starts the backend on 127.0.0.1 with a random
@@ -152,7 +153,7 @@ static/                  the interface, embedded into both binaries
 
 - **One backend, two shells.** The desktop app runs the same backend as the server, privately: it listens only on 127.0.0.1 and accepts requests only from its own window, which is given a random token at startup.
 - **Word and LaTeX** are converted by [pandoc](https://pandoc.org), which the desktop app bundles and the Docker image installs. Word equations become LaTeX, which KaTeX renders.
-- **PDFs** are imported straight away as plain text. With an AI service connected, they are then transcribed into Markdown with LaTeX maths. Claude reads the PDF directly in 8-page chunks. Other services get each page as an image, so choose a model that reads images; free tiers are rate-limited, so Lectern waits and retries. The reader switches to the transcribed version when it's ready. **Original PDF** shows the file itself for comparison.
+- **PDFs** are imported straight away. If the PDF's text contains maths (as PDFs saved from Word do), Lectern rebuilds the equations as LaTeX offline, with no AI. It reads each symbol's position and size: thin bars become fractions or square roots, and smaller raised or lowered symbols become powers and subscripts (`src/pdfmath.rs`). That covers most school and college maths. Scanned PDFs, and layouts like matrices, still need AI. With an AI service connected, they are then transcribed into Markdown with LaTeX maths. Claude reads the PDF directly in 8-page chunks. Other services get each page as an image, so choose a model that reads images; free tiers are rate-limited, so Lectern waits and retries. The reader switches to the transcribed version when it's ready. **Original PDF** shows the file itself for comparison.
 - **The assistant** gets the selected documents with each question. Converted documents are sent as text; PDFs not yet transcribed are sent as the PDF itself to Claude, or as their extracted text to other services. With Claude, prompt caching keeps follow-up questions cheap.
 - **Read-aloud** uses the system's built-in voices. On macOS you can add higher-quality voices under System Settings → Accessibility → Spoken Content. On Linux the desktop app depends on WebKitGTK's speech support, which varies by distribution; if it's silent, use the web version in Chrome or Firefox.
 

@@ -142,6 +142,22 @@ pub fn pdf_text(bytes: &[u8]) -> Result<(String, String)> {
     Ok((html, md))
 }
 
+/// PDF text as Markdown, with equations rebuilt as LaTeX from the text layer (see
+/// `pdfmath`). `None` if no page has maths, or the layout couldn't be read; then the
+/// plain extraction is used.
+pub fn pdf_maths_markdown(bytes: &[u8]) -> Option<String> {
+    let layout = crate::pdfmath::layout(bytes)?;
+    if !layout.iter().any(crate::pdfmath::page_has_maths) {
+        return None;
+    }
+    let mut md = String::new();
+    for (i, page) in layout.iter().enumerate() {
+        md.push_str(&format!("[[PAGE {}]]\n\n", i + 1));
+        md.push_str(&crate::pdfmath::page_markdown(page));
+    }
+    Some(md)
+}
+
 /// Render every page to PNG for services that read images rather than PDFs.
 /// Pages are scaled so the longer side is about 1600 px: readable maths, modest uploads.
 pub fn pdf_page_pngs(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {

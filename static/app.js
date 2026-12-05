@@ -102,7 +102,7 @@ function docStatus(d) {
     const p = d.progress || {};
     return `<span class="spinner"></span>Reading maths with AI${p.total ? ` ${p.done}/${p.total}` : "…"}`;
   }
-  if (d.kind === "pdf") return d.source === "ai" ? `${d.pages || ""} pages · maths by AI` : `${d.pages || ""} pages · text only`;
+  if (d.kind === "pdf") return d.source === "ai" ? `${d.pages || ""} pages · maths by AI` : d.source === "pdf-maths" ? `${d.pages || ""} pages · maths from text` : `${d.pages || ""} pages · text only`;
   return { docx: "Word document", tex: "LaTeX", md: "Markdown", txt: "Text" }[d.kind];
 }
 
@@ -239,7 +239,7 @@ function renderNotice(doc) {
     n.innerHTML = `<span class="grow">Equations were transcribed from the PDF by AI. If something looks off, compare with the original.</span>
       ${doc.enhance_error ? `<span>Some pages failed: ${escapeHtml(doc.enhance_error)}</span>` : ""}`;
   } else {
-    n.innerHTML = `<span class="grow">${doc.enhance_error ? `AI conversion failed: ${escapeHtml(doc.enhance_error)}. ` : ""}This is the PDF's raw text, so equations may be jumbled.</span>
+    n.innerHTML = `<span class="grow">${doc.enhance_error ? `AI conversion failed: ${escapeHtml(doc.enhance_error)}. ` : ""}${doc.source === "pdf-maths" ? "Equations were rebuilt from the PDF's text, without AI. If one looks wrong, compare with the original PDF." : "This is the PDF's raw text, so equations may be jumbled."}</span>
       <button class="btn btn-accent btn-sm" id="enhance-btn">${state.ai ? "Fix equations with AI" : "Connect AI to fix equations"}</button>`;
     $("#enhance-btn").onclick = async () => {
       if (!state.ai) return openSettings();

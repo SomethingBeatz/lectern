@@ -2519,6 +2519,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "dotenvy",
+ "euclid 0.20.14",
  "eventsource-stream",
  "futures",
  "hayro",
