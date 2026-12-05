@@ -1,0 +1,17 @@
+services:
+  lectern:
+    # Prebuilt image from GitHub Actions. To build from source instead,
+    # replace this line with:  build: .
+    image: ${LECTERN_IMAGE:-ghcr.io/somethingbeatz/lectern:latest}
+    container_name: lectern
+    restart: unless-stopped
+    ports:
+      - "${LECTERN_PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - lectern-data:/data
+
+volumes:
+  lectern-data:

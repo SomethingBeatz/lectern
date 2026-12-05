@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lectern</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232f5d50'/><path d='M8 9h7a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H8zM24 9h-3a3 3 0 0 0-3 3v12a2 2 0 0 1 2-2h4z' fill='%23f5efe0'/></svg>">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&display=swap">
+  <link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7"/><path d="M8 9h7a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H8zM24 9h-3a3 3 0 0 0-3 3v12a2 2 0 0 1 2-2h4z"/></svg>
+      <span>Lectern</span>
+    </div>
+    <div class="topbar-tools">
+      <div class="seg" role="group" aria-label="Text size">
+        <button id="font-down" title="Smaller text" aria-label="Smaller text">A−</button>
+        <button id="font-up" title="Larger text" aria-label="Larger text">A+</button>
+      </div>
+      <select id="font-family" aria-label="Reading font" title="Reading font">
+        <option value="serif">Serif</option>
+        <option value="sans">Sans</option>
+        <option value="hyper">Hyperlegible</option>
+      </select>
+      <button id="theme-toggle" class="icon-btn" title="Toggle dark mode" aria-label="Toggle dark mode">
+        <svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      </button>
+      <button id="settings-btn" class="icon-btn" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
+      <button id="assistant-toggle" class="btn btn-accent" aria-pressed="true">
+        <svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
+        <span>Study assistant</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="layout" id="layout">
+    <!-- Library -->
+    <aside class="library" aria-label="Library">
+      <div class="library-head">
+        <h2>Library</h2>
+        <button id="import-btn" class="btn btn-primary">
+          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Import
+        </button>
+        <input id="file-input" type="file" multiple hidden
+               accept=".pdf,.docx,.tex,.md,.markdown,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+      </div>
+      <p class="library-hint">Tick <span class="tick-demo" aria-hidden="true"></span> documents to give them to the assistant together.</p>
+      <ul id="doc-list" class="doc-list"></ul>
+      <div id="library-empty" class="library-empty">No documents yet.<br>Import PDFs, Word or LaTeX files — several at once is fine.</div>
+    </aside>
+
+    <!-- Reader -->
+    <main class="reader" id="reader">
+      <section id="welcome" class="welcome">
+        <div class="welcome-card" id="welcome-drop">
+          <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M10 8h16l10 10v22a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2z"/><path d="M26 8v10h10M24 24v12M18 30l6-6 6 6"/></svg>
+          <h1>Drop your documents here</h1>
+          <p>PDF, Word (.docx), LaTeX (.tex), Markdown or text. Import as many as you like — equations are rendered properly and can be read aloud.</p>
+          <button class="btn btn-primary" id="welcome-import">Choose files</button>
+        </div>
+      </section>
+
+      <section id="doc-view" class="doc-view" hidden>
+        <div class="doc-head">
+          <div class="doc-title-row">
+            <h1 id="doc-title" class="doc-title"></h1>
+            <div class="seg" id="view-toggle" role="tablist" hidden>
+              <button role="tab" data-view="reader" aria-selected="true">Reader</button>
+              <button role="tab" data-view="original" aria-selected="false">Original PDF</button>
+            </div>
+          </div>
+          <div id="doc-notice" class="notice" hidden></div>
+        </div>
+        <div class="doc-scroll" id="doc-scroll">
+          <article id="doc-content" class="doc-content" lang="en"></article>
+          <iframe id="doc-original" class="doc-original" title="Original PDF" hidden></iframe>
+        </div>
+      </section>
+
+      <!-- Read-aloud player -->
+      <div class="player" id="player" hidden>
+        <div class="player-main">
+          <button id="p-prev" class="icon-btn" title="Previous paragraph" aria-label="Previous paragraph"><svg viewBox="0 0 24 24"><path d="M6 5v14M18 5l-9 7 9 7z"/></svg></button>
+          <button id="p-play" class="play-btn" title="Read aloud (Space)" aria-label="Read aloud">
+            <svg class="i-play" viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></svg>
+            <svg class="i-pause" viewBox="0 0 24 24"><path d="M7 4h4v16H7zM13 4h4v16h-4z"/></svg>
+          </button>
+          <button id="p-next" class="icon-btn" title="Next paragraph" aria-label="Next paragraph"><svg viewBox="0 0 24 24"><path d="M18 5v14M6 5l9 7-9 7z"/></svg></button>
+          <button id="p-stop" class="icon-btn" title="Stop" aria-label="Stop"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg></button>
+        </div>
+        <div class="player-status" id="p-status" aria-live="polite">Click any paragraph to start from there</div>
+        <div class="player-opts">
+          <label>Speed
+            <select id="p-rate">
+              <option value="0.75">0.75×</option><option value="0.9">0.9×</option>
+              <option value="1" selected>1×</option><option value="1.15">1.15×</option>
+              <option value="1.3">1.3×</option><option value="1.5">1.5×</option><option value="1.75">1.75×</option><option value="2">2×</option>
+            </select>
+          </label>
+          <label>Maths
+            <select id="p-style" title="How equations are spoken">
+              <option value="clearspeak">Natural</option>
+              <option value="mathspeak">Precise</option>
+            </select>
+          </label>
+          <label class="voice-label">Voice <select id="p-voice"></select></label>
+        </div>
+      </div>
+    </main>
+
+    <!-- Assistant -->
+    <aside class="assistant" id="assistant" aria-label="Study assistant">
+      <div class="assistant-head">
+        <h2>Study assistant</h2>
+        <button id="new-chat" class="btn btn-ghost btn-sm" title="Start a new conversation">New chat</button>
+      </div>
+      <div class="context-chip" id="context-chip"></div>
+      <div class="chat" id="chat">
+        <div class="chat-intro" id="chat-intro">
+          <p>Ask anything about your documents. Try:</p>
+          <div class="quick" id="quick">
+            <button data-prompt="Summarise the key ideas in these documents in a short, well-structured overview.">Summarise</button>
+            <button data-prompt="Walk me through the most important equations, explaining what each symbol means and why the equation matters.">Explain the equations</button>
+            <button data-prompt="Quiz me on this material. Ask one question at a time and wait for my answer.">Quiz me</button>
+            <button data-prompt="Make 10 flashcards covering the key definitions, formulas and results.">Flashcards</button>
+            <button data-prompt="Explain the hardest part of this material in simpler terms, as if I were seeing it for the first time, with a worked example.">Explain it simply</button>
+          </div>
+        </div>
+      </div>
+      <form class="composer" id="composer">
+        <div class="selection-chip" id="selection-chip" hidden>
+          <span>Asking about your selection</span>
+          <button type="button" id="selection-clear" aria-label="Remove selection">×</button>
+        </div>
+        <textarea id="prompt" rows="2" placeholder="Ask about the documents… (LaTeX like $x^2$ works)"></textarea>
+        <button class="btn btn-accent send" id="send" type="submit" aria-label="Send">
+          <svg viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2-7z"/></svg>
+        </button>
+      </form>
+      <div class="ai-locked" id="ai-locked" hidden>
+        <p><strong>Connect Claude to use the assistant.</strong><br>Add your Claude API key in Settings. Reading and read-aloud work without it.</p>
+        <button class="btn btn-accent" id="ai-locked-btn">Add API key</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Selection popover -->
+  <div class="sel-pop" id="sel-pop" hidden>
+    <button id="sel-read"><svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 5V4L8 9z"/><path d="M16 9a4 4 0 0 1 0 6"/></svg>Read aloud</button>
+    <button id="sel-ask"><svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/></svg>Explain</button>
+  </div>
+
+  <!-- Drag overlay -->
+  <div class="drop-overlay" id="drop-overlay" hidden><div>Drop to import</div></div>
+
+  <!-- Settings -->
+  <dialog id="settings" class="dialog">
+    <form method="dialog" id="settings-form">
+      <h2>Settings</h2>
+      <label for="api-key">Claude API key</label>
+      <input id="api-key" type="password" autocomplete="off" placeholder="sk-ant-…">
+      <p class="help">Powers the study assistant and turns maths in PDFs into proper equations. Create a key at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com</a>. It's stored on the Lectern server, in its data folder, and never sent to the browser.</p>
+      <p class="help" id="ai-state"></p>
+      <p class="form-error" id="settings-error" hidden></p>
+      <div class="dialog-actions">
+        <button value="cancel" class="btn btn-ghost" formnovalidate>Close</button>
+        <button id="settings-save" class="btn btn-accent" value="default">Save key</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+
+  <script src="/static/vendor/katex/katex.min.js"></script>
+  <script src="/static/vendor/katex/auto-render.min.js"></script>
+  <script src="/static/vendor/marked.umd.js"></script>
+  <script src="/static/vendor/purify.min.js"></script>
+  <script src="/static/vendor/sre/sre.js"></script>
+  <script src="/static/speech.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

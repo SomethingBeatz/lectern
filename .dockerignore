@@ -1,0 +1,8 @@
+.venv
+.git
+.github
+data
+tools
+.env
+**/__pycache__
+*.md

@@ -1,0 +1,593 @@
+/* Lectern front end: library, reader, read-aloud player and study assistant. */
+const $ = (sel) => document.querySelector(sel);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("lectern." + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem("lectern." + k, JSON.stringify(v)); } catch { /* private mode */ } },
+};
+
+const state = {
+  docs: [],
+  currentId: null,
+  loadedVersion: null,
+  ai: false,
+  selected: new Set(store.get("selected", [])),
+  chat: [],          // [{role, content}]
+  busy: false,
+  pendingSelection: null,
+};
+
+const MATH_DELIMS = [
+  { left: "$$", right: "$$", display: true },
+  { left: "\\[", right: "\\]", display: true },
+  { left: "\\(", right: "\\)", display: false },
+  { left: "$", right: "$", display: false },
+  { left: "\\begin{equation}", right: "\\end{equation}", display: true },
+  { left: "\\begin{align}", right: "\\end{align}", display: true },
+];
+const renderMath = (el) => renderMathInElement(el, {
+  delimiters: MATH_DELIMS, throwOnError: false, strict: "ignore", trust: false,
+  ignoredTags: ["script", "noscript", "style", "textarea", "pre", "code", "option"],
+});
+
+function toast(msg, ms = 4000) {
+  const t = $("#toast");
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.hidden = true), ms);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, opts);
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).detail || msg; } catch { /* not JSON */ }
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+const escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+/* ======================================================== display prefs */
+function applyPrefs() {
+  const theme = store.get("theme", null);
+  if (theme) document.documentElement.dataset.theme = theme; else delete document.documentElement.dataset.theme;
+  document.documentElement.style.setProperty("--read-size", store.get("size", 19) + "px");
+  document.documentElement.dataset.font = store.get("font", "serif");
+  $("#font-family").value = store.get("font", "serif");
+}
+$("#font-up").onclick = () => { store.set("size", Math.min(32, store.get("size", 19) + 1)); applyPrefs(); };
+$("#font-down").onclick = () => { store.set("size", Math.max(14, store.get("size", 19) - 1)); applyPrefs(); };
+$("#font-family").onchange = (e) => { store.set("font", e.target.value); applyPrefs(); };
+$("#theme-toggle").onclick = () => {
+  const dark = getComputedStyle(document.documentElement).colorScheme.includes("dark");
+  store.set("theme", dark ? "light" : "dark"); applyPrefs();
+};
+$("#assistant-toggle").onclick = () => {
+  const hidden = $("#layout").classList.toggle("no-assistant");
+  $("#assistant-toggle").setAttribute("aria-pressed", String(!hidden));
+  store.set("assistantHidden", hidden);
+};
+if (store.get("assistantHidden", false)) $("#assistant-toggle").click();
+
+/* ======================================================== library */
+const KIND_LABEL = { pdf: "PDF", docx: "DOCX", tex: "TEX", md: "MD", txt: "TXT" };
+
+function docStatus(d) {
+  if (d.status === "converting") return `<span class="spinner"></span>Converting…`;
+  if (d.status === "error") return `Couldn't open this file`;
+  if (d.enhancing) {
+    const p = d.progress || {};
+    return `<span class="spinner"></span>Reading maths with AI${p.total ? ` ${p.done}/${p.total}` : "…"}`;
+  }
+  if (d.kind === "pdf") return d.source === "ai" ? `${d.pages || ""} pages · maths by AI` : `${d.pages || ""} pages · text only`;
+  return { docx: "Word document", tex: "LaTeX", md: "Markdown", txt: "Text" }[d.kind];
+}
+
+function renderLibrary() {
+  const list = $("#doc-list");
+  list.innerHTML = "";
+  $("#library-empty").hidden = state.docs.length > 0;
+  for (const d of state.docs) {
+    const li = document.createElement("li");
+    li.className = "doc-item" + (d.id === state.currentId ? " active" : "");
+    li.innerHTML = `
+      <input type="checkbox" title="Give this document to the study assistant" aria-label="Use ${escapeHtml(d.name)} in the assistant" ${state.selected.has(d.id) ? "checked" : ""}>
+      <div class="doc-icon ${d.kind}">${KIND_LABEL[d.kind]}</div>
+      <div class="doc-meta"><div class="doc-name" title="${escapeHtml(d.filename)}">${escapeHtml(d.name)}</div>
+        <div class="doc-status ${d.status === "error" ? "err" : ""}">${docStatus(d)}</div></div>
+      <button class="icon-btn doc-del" title="Remove from library" aria-label="Remove ${escapeHtml(d.name)}">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button>`;
+    li.querySelector("input").onclick = (e) => {
+      e.stopPropagation();
+      e.target.checked ? state.selected.add(d.id) : state.selected.delete(d.id);
+      store.set("selected", [...state.selected]);
+      renderContextChip();
+    };
+    li.querySelector(".doc-del").onclick = async (e) => {
+      e.stopPropagation();
+      if (!confirm(`Remove “${d.name}” from the library?`)) return;
+      await api(`/api/docs/${d.id}`, { method: "DELETE" });
+      state.selected.delete(d.id); store.set("selected", [...state.selected]);
+      if (state.currentId === d.id) closeDoc();
+      refreshDocs();
+    };
+    li.onclick = () => openDoc(d.id);
+    list.appendChild(li);
+  }
+  renderContextChip();
+}
+
+let pollTimer = null;
+async function refreshDocs() {
+  state.docs = await api("/api/docs");
+  for (const id of [...state.selected]) if (!state.docs.some((d) => d.id === id)) state.selected.delete(id);
+  renderLibrary();
+  const cur = state.docs.find((d) => d.id === state.currentId);
+  if (cur && versionOf(cur) !== state.loadedVersion && !Reader.playing) openDoc(cur.id, { keepScroll: true });
+  const busy = state.docs.some((d) => d.status === "converting" || d.enhancing);
+  clearTimeout(pollTimer);
+  if (busy || (cur && versionOf(cur) !== state.loadedVersion)) pollTimer = setTimeout(refreshDocs, 1500);
+}
+const versionOf = (d) => `${d.status}|${d.source}|${!!d.enhancing}|${d.progress?.done ?? ""}`;
+
+/* ======================================================== uploads */
+async function uploadFiles(fileList) {
+  const files = [...fileList];
+  if (!files.length) return;
+  const form = new FormData();
+  files.forEach((f) => form.append("files", f));
+  try {
+    const created = await api("/api/docs", { method: "POST", body: form });
+    toast(`Importing ${created.length} document${created.length > 1 ? "s" : ""}…`);
+    await refreshDocs();
+    if (created[0]) openDoc(created[0].id);
+  } catch (e) { toast(e.message, 7000); }
+}
+$("#import-btn").onclick = $("#welcome-import").onclick = () => $("#file-input").click();
+$("#file-input").onchange = (e) => { uploadFiles(e.target.files); e.target.value = ""; };
+
+let dragDepth = 0;
+window.addEventListener("dragenter", (e) => { if (e.dataTransfer?.types.includes("Files")) { dragDepth++; $("#drop-overlay").hidden = false; } });
+window.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("#drop-overlay").hidden = true; } });
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => {
+  e.preventDefault(); dragDepth = 0; $("#drop-overlay").hidden = true;
+  if (e.dataTransfer?.files.length) uploadFiles(e.dataTransfer.files);
+});
+
+/* ======================================================== reader */
+function closeDoc() {
+  Reader.stop();
+  state.currentId = null;
+  history.replaceState(null, "", location.pathname);
+  $("#doc-view").hidden = true; $("#welcome").hidden = false; $("#player").hidden = true;
+  renderLibrary();
+}
+
+async function openDoc(id, { keepScroll = false } = {}) {
+  const switching = id !== state.currentId;
+  if (switching) Reader.stop();
+  const scroll = $("#doc-scroll").scrollTop;
+  const doc = await api(`/api/docs/${id}`);
+  state.currentId = id;
+  state.loadedVersion = versionOf(doc);
+  store.set("lastDoc", id);
+  history.replaceState(null, "", `?doc=${id}`);
+  $("#welcome").hidden = true; $("#doc-view").hidden = false;
+  $("#doc-title").textContent = doc.name;
+  renderNotice(doc);
+
+  const isPdf = doc.kind === "pdf";
+  $("#view-toggle").hidden = !isPdf;
+  if (switching || !isPdf) setView("reader");
+  $("#doc-original").dataset.src = isPdf ? `/api/docs/${id}/original` : "";
+
+  const article = $("#doc-content");
+  if (doc.status === "converting") {
+    article.innerHTML = `<p class="muted"><span class="spinner"></span> Converting “${escapeHtml(doc.name)}”…</p>`;
+  } else if (doc.status === "error") {
+    article.innerHTML = `<h2>We couldn't open this file</h2><p>${escapeHtml(doc.error || "Unknown error")}</p>`;
+  } else {
+    article.innerHTML = doc.html || "<p><em>This document appears to be empty.</em></p>";
+    renderMath(article);
+  }
+  Reader.prepare(article);
+  $("#player").hidden = doc.status !== "ready" || !Speech.supported;
+  $("#doc-scroll").scrollTop = keepScroll && !switching ? scroll : 0;
+  renderLibrary();
+  if (doc.status === "converting" || doc.enhancing) refreshDocs();
+}
+
+function renderNotice(doc) {
+  const n = $("#doc-notice");
+  n.className = "notice"; n.hidden = true; n.innerHTML = "";
+  if (doc.kind !== "pdf" || doc.status !== "ready") return;
+  n.hidden = false;
+  if (doc.enhancing) {
+    const p = doc.progress || {}; const pct = p.total ? (100 * p.done) / p.total : 5;
+    n.classList.add("info");
+    n.innerHTML = `<span class="spinner"></span><span class="grow">Reading the equations with AI so they display and read aloud properly. Showing plain text until it's done.</span>
+      <div class="progress" aria-label="Progress"><div style="width:${pct}%"></div></div>`;
+  } else if (doc.source === "ai") {
+    n.classList.add("info");
+    n.innerHTML = `<span class="grow">Equations were transcribed from the PDF by AI. If something looks off, compare with the original.</span>
+      ${doc.enhance_error ? `<span>Some pages failed: ${escapeHtml(doc.enhance_error)}</span>` : ""}`;
+  } else {
+    n.innerHTML = `<span class="grow">${doc.enhance_error ? `AI conversion failed: ${escapeHtml(doc.enhance_error)}. ` : ""}This is the PDF's raw text, so equations may be jumbled.</span>
+      <button class="btn btn-accent btn-sm" id="enhance-btn">${state.ai ? "Fix equations with AI" : "Add API key to fix equations"}</button>`;
+    $("#enhance-btn").onclick = async () => {
+      if (!state.ai) return openSettings();
+      try { await api(`/api/docs/${doc.id}/enhance`, { method: "POST" }); refreshDocs(); openDoc(doc.id, { keepScroll: true }); }
+      catch (e) { toast(e.message); }
+    };
+  }
+}
+
+function setView(view) {
+  const orig = view === "original";
+  $("#view-toggle").querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === view)));
+  const frame = $("#doc-original");
+  if (orig && frame.src !== location.origin + frame.dataset.src) frame.src = frame.dataset.src;
+  frame.hidden = !orig;
+  $("#doc-content").hidden = orig;
+  $("#doc-scroll").classList.toggle("showing-original", orig);
+  $("#player").hidden = orig || !Speech.supported || $("#doc-view").hidden;
+  if (orig) Reader.stop();
+}
+$("#view-toggle").onclick = (e) => { if (e.target.dataset.view) setView(e.target.dataset.view); };
+
+/* ======================================================== read aloud */
+const Reader = {
+  blocks: [], index: 0, playing: false, run: 0,
+
+  prepare(article) {
+    const sel = "p, li, h1, h2, h3, h4, h5, h6, td, th, pre, blockquote, dt, dd, figcaption";
+    this.blocks = [...article.querySelectorAll(sel)].filter((el) =>
+      !el.querySelector(sel) && !el.closest(".page-marker") && el.textContent.trim());
+    this.blocks.forEach((el, i) => { el.classList.add("speakable"); el.dataset.idx = i; });
+    this.index = 0;
+    this.status();
+  },
+
+  status(text) {
+    $("#p-status").textContent = text ?? (this.blocks.length
+      ? `${this.playing ? "Reading" : "Ready"} · paragraph ${this.index + 1} of ${this.blocks.length}`
+      : "Nothing to read yet");
+    $("#player").classList.toggle("playing", this.playing);
+    $("#p-play").setAttribute("aria-label", this.playing ? "Pause" : "Read aloud");
+  },
+
+  mark(i) {
+    this.blocks.forEach((b) => b.classList.remove("speaking", "cursor"));
+    const el = this.blocks[i];
+    if (!el) return;
+    el.classList.add(this.playing ? "speaking" : "cursor");
+    const r = el.getBoundingClientRect(), box = $("#doc-scroll").getBoundingClientRect();
+    if (r.top < box.top + 60 || r.bottom > box.bottom - 120) el.scrollIntoView({ block: "center", behavior: "smooth" });
+  },
+
+  async play(from = this.index) {
+    Speech.cancel();
+    const run = ++this.run;
+    this.playing = true;
+    for (let i = from; i < this.blocks.length; i++) {
+      this.index = i; this.mark(i); this.status();
+      const text = await Speech.nodeToText(this.blocks[i]);
+      if (run !== this.run) return;
+      const finished = await Speech.speak(text);
+      if (!finished || run !== this.run) return;
+    }
+    this.playing = false; this.index = 0;
+    this.blocks.forEach((b) => b.classList.remove("speaking"));
+    this.status("Finished reading");
+  },
+
+  pause() { this.run++; Speech.cancel(); this.playing = false; this.mark(this.index); this.status(); },
+  stop() { this.run++; Speech.cancel(); this.playing = false; this.blocks.forEach((b) => b.classList.remove("speaking", "cursor")); this.status(); },
+  toggle() { this.playing ? this.pause() : this.play(); },
+  jump(i) {
+    i = Math.max(0, Math.min(this.blocks.length - 1, i));
+    if (this.playing) this.play(i); else { this.index = i; this.mark(i); this.status(); }
+  },
+
+  /* Speak an arbitrary node (selection or chat reply). */
+  async speakNode(node, label, onDone) {
+    this.stop();
+    const run = ++this.run;
+    this.status(label);
+    const text = await Speech.nodeToText(node);
+    if (run !== this.run) return;
+    $("#player").classList.add("playing");
+    await Speech.speak(text);
+    if (run === this.run) { $("#player").classList.remove("playing"); this.status(); }
+    onDone?.();
+  },
+};
+
+$("#p-play").onclick = () => Reader.toggle();
+$("#p-stop").onclick = () => Reader.stop();
+$("#p-prev").onclick = () => Reader.jump(Reader.index - 1);
+$("#p-next").onclick = () => Reader.jump(Reader.index + 1);
+$("#doc-content").addEventListener("click", (e) => {
+  if (e.target.closest("a") || !getSelection().isCollapsed) return;
+  const block = e.target.closest(".speakable");
+  if (block) Reader.jump(+block.dataset.idx);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.target.closest("input, textarea, select, [contenteditable]") || $("#settings").open) return;
+  if (e.code === "Space" && state.currentId) { e.preventDefault(); Reader.toggle(); }
+  else if (e.key === "ArrowDown" && e.altKey) Reader.jump(Reader.index + 1);
+  else if (e.key === "ArrowUp" && e.altKey) Reader.jump(Reader.index - 1);
+});
+
+/* voice + speed + maths style */
+function fillVoices() {
+  const sel = $("#p-voice");
+  const vs = Speech.voices();
+  const saved = store.get("voice", null);
+  sel.innerHTML = vs.map((v) => `<option value="${escapeHtml(v.voiceURI)}">${escapeHtml(v.name)} (${v.lang})</option>`).join("");
+  if (saved && vs.some((v) => v.voiceURI === saved)) sel.value = saved;
+  Speech.prefs.voiceURI = sel.value || null;
+}
+if (Speech.supported) {
+  fillVoices();
+  speechSynthesis.onvoiceschanged = fillVoices;
+}
+$("#p-voice").onchange = (e) => { Speech.prefs.voiceURI = e.target.value; store.set("voice", e.target.value); if (Reader.playing) Reader.play(); };
+$("#p-rate").value = String(store.get("rate", 1));
+Speech.prefs.rate = +$("#p-rate").value;
+$("#p-rate").onchange = (e) => { Speech.prefs.rate = +e.target.value; store.set("rate", +e.target.value); if (Reader.playing) Reader.play(); };
+$("#p-style").value = store.get("mathStyle", "clearspeak");
+Speech.initSRE($("#p-style").value);
+$("#p-style").onchange = (e) => { store.set("mathStyle", e.target.value); Speech.setStyle(e.target.value); if (Reader.playing) Reader.play(); };
+
+/* ======================================================== selection popover */
+function expandToMath(range) {
+  const startMath = (range.startContainer.parentElement || range.startContainer).closest?.(".katex");
+  const endMath = (range.endContainer.parentElement || range.endContainer).closest?.(".katex");
+  if (startMath) range.setStartBefore(startMath.closest(".katex-display") || startMath);
+  if (endMath) range.setEndAfter(endMath.closest(".katex-display") || endMath);
+  return range;
+}
+
+/* Selection -> plain text with maths as LaTeX, for sending to the assistant. */
+function toLatexText(node) {
+  let out = "";
+  const walk = (n) => {
+    if (n.nodeType === Node.TEXT_NODE) { out += n.nodeValue; return; }
+    if (n.nodeType === Node.ELEMENT_NODE && n.classList.contains("katex")) {
+      const tex = n.querySelector("annotation")?.textContent || "";
+      out += n.closest(".katex-display") ? `\n$$${tex}$$\n` : `$${tex}$`;
+      return;
+    }
+    n.childNodes.forEach(walk);
+    if (n.nodeType === Node.ELEMENT_NODE && /^(P|LI|H\d|DIV|TR)$/.test(n.tagName)) out += "\n";
+  };
+  walk(node);
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+let selRange = null;
+document.addEventListener("selectionchange", () => {
+  const s = getSelection();
+  const article = $("#doc-content");
+  if (!s.rangeCount || s.isCollapsed || !article.contains(s.anchorNode)) { $("#sel-pop").hidden = true; selRange = null; return; }
+});
+$("#doc-content").addEventListener("mouseup", () => setTimeout(() => {
+  const s = getSelection();
+  if (!s.rangeCount || s.isCollapsed) return;
+  selRange = expandToMath(s.getRangeAt(0).cloneRange());
+  const r = s.getRangeAt(0).getBoundingClientRect();
+  const pop = $("#sel-pop");
+  pop.hidden = false;
+  const w = pop.offsetWidth;
+  pop.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2)) + "px";
+  pop.style.top = Math.max(8, r.top - pop.offsetHeight - 8) + "px";
+}, 0));
+$("#sel-pop").addEventListener("mousedown", (e) => e.preventDefault()); // keep the selection
+$("#sel-read").onclick = () => {
+  if (!selRange) return;
+  const frag = document.createElement("div");
+  frag.appendChild(selRange.cloneContents());
+  $("#sel-pop").hidden = true;
+  Reader.speakNode(frag, "Reading selection");
+};
+$("#sel-ask").onclick = () => {
+  if (!selRange) return;
+  const frag = document.createElement("div");
+  frag.appendChild(selRange.cloneContents());
+  state.pendingSelection = toLatexText(frag);
+  $("#sel-pop").hidden = true;
+  getSelection().removeAllRanges();
+  if ($("#layout").classList.contains("no-assistant")) $("#assistant-toggle").click();
+  sendMessage("Explain this passage step by step, including what each part of any equations means.");
+};
+
+/* ======================================================== study assistant */
+function contextDocs() {
+  const ready = state.docs.filter((d) => d.status === "ready");
+  const picked = ready.filter((d) => state.selected.has(d.id));
+  if (picked.length) return picked;
+  const cur = ready.find((d) => d.id === state.currentId);
+  return cur ? [cur] : [];
+}
+
+function renderContextChip() {
+  const docs = contextDocs();
+  const chip = $("#context-chip");
+  if (!docs.length) chip.innerHTML = "No document open — ask general questions, or open a document.";
+  else if (docs.length === 1) chip.innerHTML = `Using <b>${escapeHtml(docs[0].name)}</b>${state.selected.size ? "" : " (the open document)"}`;
+  else chip.innerHTML = `Using <b>${docs.length} documents</b>: ${docs.map((d) => escapeHtml(d.name)).join(", ")}`;
+}
+
+/* Markdown + LaTeX -> safe HTML. Maths is protected from the Markdown parser. */
+function renderMarkdown(md) {
+  const math = [];
+  const protectedMd = md.replace(
+    /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<![\\$\w])\$(?![\s$])(?:\\.|[^$\n\\])+?(?<!\s)\$(?!\w)/g,
+    (m) => { math.push(m); return `@@MATH${math.length - 1}@@`; });
+  let html = marked.parse(protectedMd, { gfm: true, breaks: false });
+  html = html.replace(/@@MATH(\d+)@@/g, (_, i) => escapeHtml(math[+i]));
+  return DOMPurify.sanitize(html);
+}
+
+function addMessage(role, content, { quote } = {}) {
+  $("#chat-intro").hidden = true;
+  const el = document.createElement("div");
+  el.className = `msg ${role}`;
+  if (role === "user") {
+    if (quote) {
+      const q = document.createElement("span");
+      q.className = "quote";
+      q.textContent = quote.length > 220 ? quote.slice(0, 220) + "…" : quote;
+      el.appendChild(q);
+      renderMath(q);
+    }
+    el.appendChild(document.createTextNode(content));
+  } else if (role === "assistant") {
+    el.innerHTML = `<div class="body"><div class="typing"><i></i><i></i><i></i></div></div>`;
+  } else {
+    el.textContent = content;
+  }
+  $("#chat").appendChild(el);
+  el.scrollIntoView({ block: "end" });
+  return el;
+}
+
+function addMessageTools(el, md) {
+  const tools = document.createElement("div");
+  tools.className = "msg-tools";
+  tools.innerHTML = `
+    <button data-act="read"><svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 5V4L8 9z"/><path d="M16 9a4 4 0 0 1 0 6"/></svg><span>Read aloud</span></button>
+    <button data-act="copy"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg><span>Copy</span></button>`;
+  tools.querySelector('[data-act="read"]').onclick = (e) => {
+    const btn = e.currentTarget;
+    if (btn.dataset.on) { Reader.stop(); return; }
+    btn.dataset.on = "1"; btn.querySelector("span").textContent = "Stop";
+    Reader.speakNode(el.querySelector(".body"), "Reading the assistant's answer", () => {
+      delete btn.dataset.on; btn.querySelector("span").textContent = "Read aloud";
+    });
+  };
+  tools.querySelector('[data-act="copy"]').onclick = async () => {
+    try { await navigator.clipboard.writeText(md); toast("Copied (Markdown with LaTeX)"); } catch { toast("Couldn't copy"); }
+  };
+  el.appendChild(tools);
+}
+
+async function sendMessage(text) {
+  text = text.trim();
+  if (state.busy || (!text && !state.pendingSelection)) return;
+  if (!state.ai) return openSettings();
+  const docs = contextDocs();
+  const selection = state.pendingSelection;
+  state.pendingSelection = null;
+  $("#selection-chip").hidden = true;
+  const question = text || "Explain this passage step by step.";
+  const content = selection
+    ? `About this passage from the document${docs.length === 1 ? ` "${docs[0].name}"` : ""}:\n\n${selection.split("\n").map((l) => "> " + l).join("\n")}\n\n${question}`
+    : question;
+  addMessage("user", question, { quote: selection });
+  state.chat.push({ role: "user", content });
+
+  const el = addMessage("assistant");
+  const body = el.querySelector(".body");
+  state.busy = true; $("#send").disabled = true;
+  let md = "", scheduled = false;
+  const paint = () => {
+    scheduled = false;
+    body.innerHTML = renderMarkdown(md);
+    renderMath(body);
+    const chat = $("#chat");
+    if (chat.scrollHeight - chat.scrollTop - chat.clientHeight < 160) chat.scrollTop = chat.scrollHeight;
+  };
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ doc_ids: docs.map((d) => d.id), messages: state.chat }),
+    });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const line = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        if (!line.startsWith("data: ")) continue;
+        const ev = JSON.parse(line.slice(6));
+        if (ev.type === "text") { md += ev.text; if (!scheduled) { scheduled = true; requestAnimationFrame(paint); } }
+        else if (ev.type === "error") throw new Error(ev.message);
+      }
+    }
+    paint();
+    if (!md) throw new Error("No answer came back. Try again.");
+    state.chat.push({ role: "assistant", content: md });
+    addMessageTools(el, md);
+  } catch (e) {
+    if (md) { paint(); state.chat.push({ role: "assistant", content: md }); }
+    else { el.remove(); state.chat.pop(); }
+    addMessage("error", e.message);
+  } finally {
+    state.busy = false; $("#send").disabled = false;
+  }
+}
+
+$("#composer").onsubmit = (e) => { e.preventDefault(); const t = $("#prompt").value; $("#prompt").value = ""; autoGrow(); sendMessage(t); };
+const autoGrow = () => { const t = $("#prompt"); t.style.height = "auto"; t.style.height = Math.min(160, t.scrollHeight) + "px"; };
+$("#prompt").addEventListener("input", autoGrow);
+$("#prompt").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#composer").requestSubmit(); } });
+$("#quick").onclick = (e) => { if (e.target.dataset.prompt) sendMessage(e.target.dataset.prompt); };
+$("#new-chat").onclick = () => {
+  if (state.busy) return;
+  state.chat = [];
+  $("#chat").querySelectorAll(".msg").forEach((m) => m.remove());
+  $("#chat-intro").hidden = false;
+};
+$("#selection-clear").onclick = () => { state.pendingSelection = null; $("#selection-chip").hidden = true; };
+
+/* ======================================================== settings */
+function setAI(on) {
+  state.ai = on;
+  $("#ai-locked").hidden = on;
+  $("#ai-state").textContent = on ? "✓ A key is configured. Saving a new one replaces it." : "No key configured yet.";
+}
+function openSettings() {
+  $("#settings-error").hidden = true;
+  $("#api-key").value = "";
+  $("#settings").showModal();
+}
+$("#settings-btn").onclick = $("#ai-locked-btn").onclick = openSettings;
+$("#settings-save").onclick = async (e) => {
+  e.preventDefault();
+  const key = $("#api-key").value.trim();
+  if (!key) return;
+  const btn = $("#settings-save");
+  btn.disabled = true; btn.textContent = "Checking…";
+  try {
+    await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ api_key: key }) });
+    setAI(true);
+    $("#settings").close();
+    toast("Connected to Claude. The study assistant is ready.");
+    if (state.currentId) openDoc(state.currentId, { keepScroll: true });
+  } catch (err) {
+    $("#settings-error").textContent = err.message; $("#settings-error").hidden = false;
+  } finally { btn.disabled = false; btn.textContent = "Save key"; }
+};
+
+/* ======================================================== start */
+(async () => {
+  applyPrefs();
+  try {
+    const s = await api("/api/status");
+    setAI(s.ai);
+    await refreshDocs();
+    const wanted = new URLSearchParams(location.search).get("doc") || store.get("lastDoc", null);
+    if (wanted && state.docs.some((d) => d.id === wanted)) openDoc(wanted);
+  } catch (e) { toast("Couldn't reach the Lectern server: " + e.message, 8000); }
+})();
+window.addEventListener("beforeunload", () => Speech.cancel());
