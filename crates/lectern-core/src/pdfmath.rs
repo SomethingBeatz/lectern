@@ -552,8 +552,17 @@ pub fn page_has_maths(p: &PageLayout) -> bool {
     p.glyphs.iter().any(|g| is_core(&g.text) && dedupe(&g.text) != "\u{FFFD}")
 }
 
-/// Find the equations on a page (in reading order) and turn the page into Markdown.
-pub fn page_markdown(p: &PageLayout) -> String {
+/// A picture to place on the page: its top and bottom edge (PDF y, upwards) and the
+/// Markdown path of the saved image.
+pub struct Picture {
+    pub top: f64,
+    pub bottom: f64,
+    pub path: String,
+}
+
+/// Find the equations on a page (in reading order) and turn the page into Markdown,
+/// with each picture placed before the first line that starts below its top edge.
+pub fn page_markdown(p: &PageLayout, pictures: &[Picture]) -> String {
     let gs = &p.glyphs;
     let near_bar = |g: &Glyph| p.bars.iter().any(|b| g.cx() >= b.x - 1.0 && g.cx() <= b.right() + 1.0 && (g.y - b.y).abs() < 2.0 * g.size.max(8.0));
     // 1. Maths runs: stretches (in content order) of maths-compatible glyphs containing a core one.
@@ -682,7 +691,20 @@ pub fn page_markdown(p: &PageLayout) -> String {
         }
         para.clear();
     };
+    let mut pics: Vec<&Picture> = pictures.iter().collect();
+    pics.sort_by(|a, b| b.top.total_cmp(&a.top));
+    let mut pics = pics.into_iter().peekable();
+    let picture_md = |pic: &Picture| format!("![]({})\n\n", pic.path);
     for l in &lines {
+        // Pictures that start above this line come first. (Text beside a picture,
+        // e.g. a caption to its right, follows it.)
+        if pics.peek().is_some_and(|pic| pic.top > l.y + 0.8 * l.size) {
+            flush(&mut para, &mut out);
+            prev_y = None;
+            while let Some(pic) = pics.next_if(|pic| pic.top > l.y + 0.8 * l.size) {
+                out.push_str(&picture_md(pic));
+            }
+        }
         let maths: Vec<&String> = l.parts.iter().filter(|(m, _)| *m).map(|(_, s)| s).collect();
         let text: String = l.parts.iter().filter(|(m, _)| !*m).map(|(_, s)| s.as_str()).collect();
         let display = !maths.is_empty() && (text.trim().is_empty() || label.is_match(&text)) && l.parts.first().is_some_and(|(m, s)| *m || s.trim().is_empty());
@@ -714,6 +736,9 @@ pub fn page_markdown(p: &PageLayout) -> String {
         prev_y = Some((l.y, l.size));
     }
     flush(&mut para, &mut out);
+    for pic in pics {
+        out.push_str(&picture_md(pic));
+    }
     out
 }
 
@@ -838,7 +863,10 @@ mod tests {
                 glyphs.push(Glyph { space_before: i == 9, ..g(400.0 + i as f64 * 6.0, 460.0, 12.0, &c.to_string()) });
             }
         }
-        let md = page_markdown(&PageLayout { glyphs, bars: vec![] });
+        let pictures = [Picture { top: 480.0, bottom: 470.0, path: "media/p1.png".into() }];
+        let md = page_markdown(&PageLayout { glyphs, bars: vec![] }, &pictures);
+        let (pic, eq) = (md.find("![](media/p1.png)").expect("picture"), md.find("$$x^{2}").unwrap());
+        assert!(md.find("where").unwrap() < pic && pic < eq, "picture goes between the lines: {md}");
         assert!(md.contains("where $x$ is"), "{md}");
         assert!(md.contains("$$x^{2}=1$$"), "{md}");
         assert!(md.contains("*Equation 1*"), "{md}");

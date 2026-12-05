@@ -4,6 +4,7 @@
 pub mod claude;
 pub mod convert;
 pub mod openai;
+pub mod pdfimages;
 pub mod pdfmath;
 pub mod settings;
 pub mod storage;
@@ -261,14 +262,19 @@ async fn convert_doc(st: &Shared, id: &str) -> Result<()> {
     let src = dir.join(&meta.file);
     if meta.kind == "pdf" {
         let bytes = tokio::fs::read(&src).await?;
-        let (st2, dir2) = (st.clone(), dir.clone());
+        let (st2, dir2, id2) = (st.clone(), dir.clone(), id.to_string());
         let (html, md, pages, source) = tokio::task::spawn_blocking(move || -> Result<_> {
             let pages = convert::pdf_page_count(&bytes).ok();
-            // Equations rebuilt offline from the text layer, when the PDF has them.
-            if let Some(md) = convert::pdf_maths_markdown(&bytes) {
-                match st2.pandoc.markdown_to_html(&md, &dir2) {
-                    Ok(html) => return Ok((html, md, pages, "pdf-maths")),
-                    Err(e) => tracing::warn!("rebuilt maths couldn't be converted, using plain text: {e}"),
+            // Text with its pictures, and equations rebuilt offline where the PDF has them.
+            if let Some(doc) = convert::pdf_layout(&bytes, &dir2) {
+                match st2.pandoc.markdown_to_html(&doc.markdown, &dir2) {
+                    Ok(html) => {
+                        let manifest: Vec<_> = doc.pictures.iter().map(|(page, path)| json!({"page": page, "path": path})).collect();
+                        std::fs::write(dir2.join(PICTURES_FILE), serde_json::to_vec(&manifest)?)?;
+                        let source = if doc.has_maths { "pdf-maths" } else { "pdf-text" };
+                        return Ok((convert::link_media(&html, &id2), doc.markdown, pages, source));
+                    }
+                    Err(e) => tracing::warn!("PDF layout couldn't be converted, using plain text: {e}"),
                 }
             }
             let (html, md) = convert::pdf_text(&bytes)?;
@@ -298,6 +304,9 @@ async fn convert_doc(st: &Shared, id: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Pictures cut out of a PDF on import, as JSON [{page, path}], for placing in AI transcripts.
+const PICTURES_FILE: &str = "pdf-pictures.json";
 
 /// Re-read a PDF with the AI service so its maths becomes real LaTeX.
 async fn enhance_job(st: Shared, id: String) {
@@ -391,9 +400,19 @@ async fn enhance_doc(st: &Shared, id: &str) -> Result<()> {
         })
         .collect::<Vec<_>>()
         .join("\n\n");
+    // Keep the PDF's pictures: they go where the transcription describes a figure.
+    let pictures: Vec<(usize, String)> = std::fs::read(dir.join(PICTURES_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| Some((v["page"].as_u64()? as usize, v["path"].as_str()?.to_string())))
+        .collect();
+    let md = convert::add_pictures_to_transcript(&md, &pictures);
     let st2 = st.clone();
     let (md2, dir2) = (md.clone(), dir.clone());
     let html = tokio::task::spawn_blocking(move || st2.pandoc.markdown_to_html(&md2, &dir2)).await??;
+    let html = convert::link_media(&html, id);
     std::fs::write(dir.join("content.md"), md)?;
     std::fs::write(dir.join("content.html"), html)?;
     st.lib.update(id, |m| {
