@@ -205,8 +205,11 @@ async function openDoc(id, { keepScroll = false } = {}) {
 
   const isPdf = doc.kind === "pdf";
   $("#view-toggle").hidden = !isPdf;
-  if (switching || !isPdf) setView("reader");
+  $("#tab-readalong").hidden = !(isPdf && doc.status === "ready");
   $("#doc-original").dataset.src = isPdf ? `/api/docs/${id}/original` : "";
+  // PDFs open in the last view used for PDFs (Read along at first).
+  let view = switching ? (isPdf ? store.get("pdfView", "readalong") : "reader") : state.view || "reader";
+  if (!isPdf || (view === "readalong" && $("#tab-readalong").hidden)) view = "reader";
 
   const article = $("#doc-content");
   if (doc.status === "converting") {
@@ -217,8 +220,9 @@ async function openDoc(id, { keepScroll = false } = {}) {
     article.innerHTML = doc.html || "<p><em>This document appears to be empty.</em></p>";
     renderMath(article);
   }
-  Reader.prepare(article);
-  $("#player").hidden = doc.status !== "ready" || !Speech.supported;
+  if (switching) state.raFor = null;
+  setView(view, { refresh: true });
+  $("#player").hidden = doc.status !== "ready" || !Speech.supported || view === "original";
   $("#doc-scroll").scrollTop = keepScroll && !switching ? scroll : 0;
   renderLibrary();
   if (doc.status === "converting" || doc.enhancing) refreshDocs();
@@ -262,24 +266,130 @@ function renderNotice(doc) {
   }
 }
 
-function setView(view) {
-  const orig = view === "original";
+function setView(view, { refresh = false } = {}) {
+  const changed = view !== state.view;
+  state.view = view;
   $("#view-toggle").querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === view)));
   const frame = $("#doc-original");
+  const orig = view === "original";
   if (orig && frame.src !== location.origin + frame.dataset.src) frame.src = frame.dataset.src;
   frame.hidden = !orig;
-  $("#doc-content").hidden = orig;
+  $("#doc-content").hidden = view !== "reader";
+  $("#doc-readalong").hidden = view !== "readalong";
   $("#doc-scroll").classList.toggle("showing-original", orig);
   $("#player").hidden = orig || !Speech.supported || $("#doc-view").hidden;
-  if (orig) Reader.stop();
+  if (changed) Reader.stop();
+  if (view === "reader" && (changed || refresh)) Reader.prepare($("#doc-content"));
+  if (view === "readalong") showReadalong(state.currentId);
 }
-$("#view-toggle").onclick = (e) => { if (e.target.dataset.view) setView(e.target.dataset.view); };
+$("#view-toggle").onclick = (e) => {
+  const view = e.target.dataset.view;
+  if (!view) return;
+  store.set("pdfView", view);
+  setView(view);
+};
+
+/* ======================================================== read along */
+/* The original pages as images, with each sentence's position from the server.
+   Sentences are spoken from hidden text (equations rendered by KaTeX, so they read
+   properly) while their boxes are highlighted on the page. */
+async function showReadalong(id) {
+  const box = $("#doc-readalong");
+  if (state.raFor === id) {
+    if (Reader.list !== state.ra) Reader.prepareList(state.ra);
+    return;
+  }
+  state.raFor = id;
+  box.innerHTML = `<p class="ra-loading"><span class="spinner"></span> Preparing the pages…</p>`;
+  let data;
+  try {
+    data = await api(`/api/docs/${id}/readalong`);
+  } catch (e) {
+    if (state.currentId !== id) return;
+    state.raFor = null;
+    $("#tab-readalong").hidden = true;
+    toast(e.message);
+    if (state.view === "readalong") setView("reader");
+    return;
+  }
+  if (state.currentId !== id || state.raFor !== id) return;
+  box.innerHTML = "";
+  const pages = data.pages.map((p, i) => {
+    const page = document.createElement("div");
+    page.className = "ra-page";
+    page.style.aspectRatio = `${p.w} / ${p.h}`;
+    const img = new Image();
+    img.loading = "lazy"; img.decoding = "async"; img.alt = `Page ${i + 1}`;
+    img.src = `/api/docs/${id}/pages/${i + 1}`;
+    page.append(img);
+    box.append(page);
+    return page;
+  });
+  const text = document.createElement("div");
+  text.className = "ra-text";
+  text.setAttribute("aria-hidden", "true");
+  const items = [];
+  for (const s of data.sentences) {
+    if (s.skip || !pages[s.page - 1]) continue;
+    const idx = items.length;
+    const span = document.createElement("span");
+    span.innerHTML = s.parts
+      .map((p) => (p.m !== undefined ? (p.d ? `\\[${escapeHtml(p.m)}\\]` : `\\(${escapeHtml(p.m)}\\)`) : escapeHtml(p.t)))
+      .join("");
+    text.append(span);
+    const rects = s.rects.map(([x, y, w, h]) => {
+      const r = document.createElement("div");
+      r.className = "ra-sent";
+      r.dataset.idx = idx;
+      Object.assign(r.style, { left: `${x * 100}%`, top: `${y * 100}%`, width: `${w * 100}%`, height: `${h * 100}%` });
+      pages[s.page - 1].append(r);
+      return r;
+    });
+    items.push({ span, rects });
+  }
+  box.append(text);
+  renderMath(text);
+  let lit = [];
+  state.ra = {
+    blocks: items.map((i) => i.span),
+    unit: "sentence",
+    mark(i, playing) {
+      lit.forEach((r) => r.classList.remove("speaking", "cursor"));
+      lit = items[i]?.rects || [];
+      lit.forEach((r) => r.classList.add(playing ? "speaking" : "cursor"));
+      const first = lit[0];
+      if (!first) return;
+      const r = first.getBoundingClientRect(), view = $("#doc-scroll").getBoundingClientRect();
+      if (r.top < view.top + 60 || r.bottom > view.bottom - 140) first.scrollIntoView({ block: "center", behavior: "smooth" });
+    },
+  };
+  if (state.view === "readalong") Reader.prepareList(state.ra);
+}
+const raBox = $("#doc-readalong");
+const raGroup = (el) => el?.closest?.(".ra-sent") ? raBox.querySelectorAll(`.ra-sent[data-idx="${el.closest(".ra-sent").dataset.idx}"]`) : [];
+raBox.addEventListener("mouseover", (e) => raGroup(e.target).forEach((r) => r.classList.add("hover")));
+raBox.addEventListener("mouseout", (e) => raGroup(e.target).forEach((r) => r.classList.remove("hover")));
+// Click any sentence to read from there.
+raBox.addEventListener("click", (e) => {
+  const r = e.target.closest(".ra-sent");
+  if (r) Reader.play(+r.dataset.idx);
+});
+
 
 /* ======================================================== read aloud */
 const Reader = {
-  blocks: [], index: 0, playing: false, run: 0,
+  blocks: [], index: 0, playing: false, run: 0, unit: "paragraph", list: null,
+
+  /* Read a prepared list instead of the article: { blocks, unit, mark(i, playing) }. */
+  prepareList(list) {
+    this.stop();
+    this.list = list; this.blocks = list.blocks; this.unit = list.unit; this.index = 0;
+    this.status();
+  },
 
   prepare(article) {
+    this.stop();
+    this.list = null; this.unit = "paragraph";
     const sel = "p, li, h1, h2, h3, h4, h5, h6, td, th, pre, blockquote, dt, dd, figcaption";
     this.blocks = [...article.querySelectorAll(sel)].filter((el) =>
       !el.querySelector(sel) && !el.closest(".page-marker") && el.textContent.trim());
@@ -290,13 +400,14 @@ const Reader = {
 
   status(text) {
     $("#p-status").textContent = text ?? (this.blocks.length
-      ? `${this.playing ? "Reading" : "Ready"} · paragraph ${this.index + 1} of ${this.blocks.length}`
+      ? `${this.playing ? "Reading" : "Ready"} · ${this.unit} ${this.index + 1} of ${this.blocks.length}`
       : "Nothing to read yet");
     $("#player").classList.toggle("playing", this.playing);
     $("#p-play").setAttribute("aria-label", this.playing ? "Pause" : "Read aloud");
   },
 
   mark(i) {
+    if (this.list) return this.list.mark(i, this.playing);
     this.blocks.forEach((b) => b.classList.remove("speaking", "cursor"));
     const el = this.blocks[i];
     if (!el) return;
@@ -318,11 +429,12 @@ const Reader = {
     }
     this.playing = false; this.index = 0;
     this.blocks.forEach((b) => b.classList.remove("speaking"));
+    this.list?.mark(-1, false);
     this.status("Finished reading");
   },
 
   pause() { this.run++; Speech.cancel(); this.playing = false; this.mark(this.index); this.status(); },
-  stop() { this.run++; Speech.cancel(); this.playing = false; this.blocks.forEach((b) => b.classList.remove("speaking", "cursor")); this.status(); },
+  stop() { this.run++; Speech.cancel(); this.playing = false; this.blocks.forEach((b) => b.classList.remove("speaking", "cursor")); this.list?.mark(-1, false); this.status(); },
   toggle() { this.playing ? this.pause() : this.play(); },
   jump(i) {
     i = Math.max(0, Math.min(this.blocks.length - 1, i));

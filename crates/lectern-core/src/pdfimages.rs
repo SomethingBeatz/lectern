@@ -149,6 +149,40 @@ fn extract_inner(bytes: &[u8], text_pages: &[bool]) -> Vec<PageImage> {
     out
 }
 
+/// For each page: the transform from PDF user space to the rendered page (points, origin
+/// top-left, crop box and rotation applied) and the rendered page size in points.
+pub fn page_frames(bytes: &[u8]) -> Option<Vec<(Affine, f64, f64)>> {
+    std::panic::catch_unwind(|| {
+        let pdf = Pdf::new(bytes.to_vec()).ok()?;
+        let frames = pdf
+            .pages()
+            .iter()
+            .map(|page| {
+                let (w, h) = page.render_dimensions();
+                (page.initial_transform(true).to_kurbo(), w as f64, h as f64)
+            })
+            .collect();
+        Some(frames)
+    })
+    .ok()
+    .flatten()
+}
+
+/// Render one page (1-based) as PNG, `width` pixels wide.
+pub fn render_page(bytes: &[u8], page: usize, width: f64) -> Option<Vec<u8>> {
+    std::panic::catch_unwind(|| {
+        let pdf = Pdf::new(bytes.to_vec()).ok()?;
+        let pages = pdf.pages();
+        let p = pages.get(page.checked_sub(1)?)?;
+        let (w, _) = p.render_dimensions();
+        let scale = (width / (w as f64).max(1.0)).clamp(0.25, 4.0) as f32;
+        let settings = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE };
+        render(p, &RenderCache::new(), &InterpreterSettings::default(), &RenderSettings::default(), &settings).into_png().ok()
+    })
+    .ok()
+    .flatten()
+}
+
 fn crop_png(src: &Pixmap, r: Rect) -> Option<Vec<u8>> {
     let x0 = r.x0.floor().max(0.0) as u16;
     let y0 = r.y0.floor().max(0.0) as u16;

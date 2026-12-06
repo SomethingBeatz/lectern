@@ -529,7 +529,7 @@ fn mode(v: &[f64]) -> f64 {
 
 enum Item {
     Text(Glyph),
-    Math { latex: String, x: f64, right: f64, y: f64, size: f64, space_before: bool },
+    Math { latex: String, x: f64, right: f64, y: f64, size: f64, bottom: f64, top: f64, space_before: bool },
 }
 
 impl Item {
@@ -547,25 +547,70 @@ impl Item {
     }
 }
 
+/// A word, or an equation, with its box on the page (PDF user space, y upwards).
+#[derive(Clone, Debug)]
+struct Token {
+    math: bool,
+    text: String,
+    x0: f64,
+    x1: f64,
+    bottom: f64,
+    top: f64,
+    space_before: bool,
+}
+
+struct Line {
+    y: f64,
+    size: f64,
+    tokens: Vec<Token>,
+}
+
+impl Line {
+    fn text(&self) -> String {
+        let mut s = String::new();
+        for t in self.tokens.iter().filter(|t| !t.math) {
+            if t.space_before && !s.is_empty() {
+                s.push(' ');
+            }
+            s.push_str(&t.text);
+        }
+        s
+    }
+}
+
+static LABEL: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^\s*(\(\s*\d+(\.\d+)*\s*\)|(Equation|Eq\.?)\s*\d+(\.\d+)*)\s*$").unwrap());
+
+impl Line {
+    /// A line holding only maths (and maybe an equation number) is a displayed equation.
+    fn is_display(&self) -> bool {
+        let has_maths = self.tokens.iter().any(|t| t.math);
+        let text = self.text();
+        has_maths && (text.trim().is_empty() || LABEL.is_match(&text)) && self.tokens.first().is_some_and(|t| t.math)
+    }
+    fn maths(&self) -> String {
+        self.tokens.iter().filter(|t| t.math).map(|t| t.text.as_str()).collect::<Vec<_>>().join(" \\qquad ")
+    }
+}
+
+/// A new paragraph starts after a bigger gap than normal line spacing.
+fn paragraph_break(prev: Option<(f64, f64)>, l: &Line) -> bool {
+    prev.is_some_and(|(py, ps)| {
+        let gap = py - l.y;
+        gap > 1.5 * ps.max(l.size) || gap < -0.5 * l.size
+    })
+}
+
 /// Does this page have maths worth rebuilding?
 pub fn page_has_maths(p: &PageLayout) -> bool {
     p.glyphs.iter().any(|g| is_core(&g.text) && dedupe(&g.text) != "\u{FFFD}")
 }
 
-/// A picture to place on the page: its top and bottom edge (PDF y, upwards) and the
-/// Markdown path of the saved image.
-pub struct Picture {
-    pub top: f64,
-    pub bottom: f64,
-    pub path: String,
-}
-
-/// Find the equations on a page (in reading order) and turn the page into Markdown,
-/// with each picture placed before the first line that starts below its top edge.
-pub fn page_markdown(p: &PageLayout, pictures: &[Picture]) -> String {
+/// Text glyphs and rebuilt equations, in content order.
+fn page_items(p: &PageLayout) -> Vec<Item> {
     let gs = &p.glyphs;
     let near_bar = |g: &Glyph| p.bars.iter().any(|b| g.cx() >= b.x - 1.0 && g.cx() <= b.right() + 1.0 && (g.y - b.y).abs() < 2.0 * g.size.max(8.0));
-    // 1. Maths runs: stretches (in content order) of maths-compatible glyphs containing a core one.
+    // Maths runs: stretches (in content order) of maths-compatible glyphs containing a core one.
     let mut items: Vec<Item> = Vec::new();
     let mut i = 0;
     while i < gs.len() {
@@ -603,7 +648,6 @@ pub fn page_markdown(p: &PageLayout, pictures: &[Picture]) -> String {
             lead -= 1;
         }
         let lead = if run[lead].space_before || lead == 0 { lead } else { first_core };
-        let lead = if lead == 0 { 0 } else { lead };
         let mut end = run.len();
         while end > first_core + 1 && matches!(run[end - 1].text.as_str(), "." | "," | ";" | ":") {
             end -= 1;
@@ -621,28 +665,29 @@ pub fn page_markdown(p: &PageLayout, pictures: &[Picture]) -> String {
             .collect();
         let (latex, base) = parse(eq, &bars);
         let size = eq.iter().map(|g| g.size).fold(0.0, f64::max);
+        let bottom = eq.iter().map(|g| g.y - 0.22 * g.size).chain(bars.iter().map(|b| b.y - 1.0)).fold(f64::MAX, f64::min);
+        let top = eq.iter().map(|g| g.y + 0.78 * g.size).chain(bars.iter().map(|b| b.y + 1.0)).fold(f64::MIN, f64::max);
+        let x1 = bars.iter().map(|b| b.right()).fold(x1, f64::max);
         if !latex.is_empty() {
-            items.push(Item::Math { latex, x: x0, right: x1, y: base, size, space_before: eq[0].space_before });
+            items.push(Item::Math { latex, x: x0, right: x1, y: base, size, bottom, top, space_before: eq[0].space_before });
         }
         for g in &run[end..] {
             items.push(Item::Text(g.clone()));
         }
         i = j;
     }
+    items
+}
 
-    // 2. Lines, then paragraphs.
-    struct Line {
-        y: f64,
-        size: f64,
-        parts: Vec<(bool, String)>, // (is_maths, content)
-    }
+/// Group a page's items into lines of words and equations.
+fn page_lines(p: &PageLayout) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     let mut prev_right: Option<f64> = None;
-    for it in items {
+    for it in page_items(p) {
         let (y, size) = (it.y(), it.size().max(1.0));
         let new_line = lines.last().is_none_or(|l| (y - l.y).abs() > 0.6 * l.size.max(size));
         if new_line {
-            lines.push(Line { y, size, parts: Vec::new() });
+            lines.push(Line { y, size, tokens: Vec::new() });
             prev_right = None;
         }
         let line = lines.last_mut().unwrap();
@@ -651,35 +696,43 @@ pub fn page_markdown(p: &PageLayout, pictures: &[Picture]) -> String {
             Item::Text(g) => {
                 let gap = prev_right.is_some_and(|r| g.x - r > 0.22 * g.size);
                 let text = g.text.replace('\u{FFFD}', "");
-                match line.parts.last_mut() {
-                    Some((false, s)) => {
-                        if (g.space_before || gap) && !s.ends_with(' ') {
-                            s.push(' ');
-                        }
-                        s.push_str(&text);
-                    }
-                    _ => line.parts.push((false, if (g.space_before || gap) && !line.parts.is_empty() { format!(" {text}") } else { text })),
+                let (bottom, top) = (g.y - 0.22 * g.size, g.y + 0.78 * g.size);
+                let joins = !(g.space_before || gap) && line.tokens.last().is_some_and(|t| !t.math);
+                if joins {
+                    let t = line.tokens.last_mut().unwrap();
+                    t.text.push_str(&text);
+                    t.x1 = t.x1.max(g.right());
+                    t.bottom = t.bottom.min(bottom);
+                    t.top = t.top.max(top);
+                } else if !text.is_empty() {
+                    let space_before = (g.space_before || gap) && !line.tokens.is_empty();
+                    line.tokens.push(Token { math: false, text, x0: g.x, x1: g.right(), bottom, top, space_before });
                 }
                 prev_right = Some(g.right());
             }
-            Item::Math { latex, x, right, space_before, .. } => {
+            Item::Math { latex, x, right, bottom, top, space_before, .. } => {
                 let gap = prev_right.is_some_and(|r| x - r > 0.22 * size);
-                if (space_before || gap) && !line.parts.is_empty() {
-                    if let Some((false, s)) = line.parts.last_mut() {
-                        if !s.ends_with(' ') {
-                            s.push(' ');
-                        }
-                    } else {
-                        line.parts.push((false, " ".into()));
-                    }
-                }
-                line.parts.push((true, latex));
+                let space_before = (space_before || gap) && !line.tokens.is_empty();
+                line.tokens.push(Token { math: true, text: latex, x0: x, x1: right, bottom, top, space_before });
                 prev_right = Some(right);
             }
         }
     }
+    lines
+}
 
-    let label = regex::Regex::new(r"^\s*(\(\s*\d+(\.\d+)*\s*\)|(Equation|Eq\.?)\s*\d+(\.\d+)*)\s*$").unwrap();
+/// A picture to place on the page: its top and bottom edge (PDF y, upwards) and the
+/// Markdown path of the saved image.
+pub struct Picture {
+    pub top: f64,
+    pub bottom: f64,
+    pub path: String,
+}
+
+/// Find the equations on a page (in reading order) and turn the page into Markdown,
+/// with each picture placed before the first line that starts below its top edge.
+pub fn page_markdown(p: &PageLayout, pictures: &[Picture]) -> String {
+    let lines = page_lines(p);
     let mut out = String::new();
     let mut para = String::new();
     let mut prev_y: Option<(f64, f64)> = None;
@@ -705,32 +758,30 @@ pub fn page_markdown(p: &PageLayout, pictures: &[Picture]) -> String {
                 out.push_str(&picture_md(pic));
             }
         }
-        let maths: Vec<&String> = l.parts.iter().filter(|(m, _)| *m).map(|(_, s)| s).collect();
-        let text: String = l.parts.iter().filter(|(m, _)| !*m).map(|(_, s)| s.as_str()).collect();
-        let display = !maths.is_empty() && (text.trim().is_empty() || label.is_match(&text)) && l.parts.first().is_some_and(|(m, s)| *m || s.trim().is_empty());
-        if display {
+        if l.is_display() {
             flush(&mut para, &mut out);
-            out.push_str(&format!("$${}$$\n\n", maths.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" \\qquad ")));
+            out.push_str(&format!("$${}$$\n\n", l.maths()));
+            let text = l.text();
             if !text.trim().is_empty() {
                 out.push_str(&format!("*{}*\n\n", escape_md(text.trim())));
             }
             prev_y = None;
             continue;
         }
-        if let Some((py, ps)) = prev_y {
-            let gap = py - l.y;
-            if gap > 1.5 * ps.max(l.size) || gap < -0.5 * l.size {
-                flush(&mut para, &mut out);
-            }
+        if paragraph_break(prev_y, l) {
+            flush(&mut para, &mut out);
         }
         if !para.is_empty() && !para.ends_with(' ') {
             para.push(' ');
         }
-        for (m, s) in &l.parts {
-            if *m {
-                para.push_str(&format!("${}$", s));
+        for (k, t) in l.tokens.iter().enumerate() {
+            if k > 0 && t.space_before {
+                para.push(' ');
+            }
+            if t.math {
+                para.push_str(&format!("${}$", t.text));
             } else {
-                para.push_str(&escape_md(s));
+                para.push_str(&escape_md(&t.text));
             }
         }
         prev_y = Some((l.y, l.size));
@@ -739,6 +790,144 @@ pub fn page_markdown(p: &PageLayout, pictures: &[Picture]) -> String {
     for pic in pics {
         out.push_str(&picture_md(pic));
     }
+    out
+}
+
+/// Part of a sentence: plain text, or an equation (LaTeX).
+#[derive(Clone, Debug, serde::Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum Part {
+    Text { t: String },
+    Math { m: String, d: bool },
+}
+
+/// A sentence (or a displayed equation) with the boxes it covers on the page, one per
+/// line, in PDF user space: [x0, bottom, x1, top].
+#[derive(Clone, Debug)]
+pub struct Sentence {
+    pub parts: Vec<Part>,
+    pub boxes: Vec<[f64; 4]>,
+}
+
+impl Sentence {
+    /// Plain text, for spotting repeated headers and footers.
+    pub fn plain(&self) -> String {
+        self.parts
+            .iter()
+            .map(|p| match p {
+                Part::Text { t } => t.as_str(),
+                Part::Math { m, .. } => m.as_str(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Words that end in a full stop without ending the sentence.
+fn is_abbreviation(word: &str) -> bool {
+    let w = word.trim_start_matches(['(', '[', '"', '“', '‘', '\'']).to_lowercase();
+    const ABBR: &[&str] = &[
+        "e.g.", "i.e.", "etc.", "vs.", "fig.", "figs.", "eq.", "eqs.", "no.", "dr.", "mr.", "mrs.", "ms.", "prof.", "approx.",
+        "ca.", "cf.", "al.", "st.", "vol.", "p.", "pp.", "ch.", "sec.", "min.", "max.", "dept.", "inc.", "ltd.",
+    ];
+    if ABBR.contains(&w.as_str()) {
+        return true;
+    }
+    // Initials ("J.") and dotted acronyms ("U.K.").
+    let letters: Vec<&str> = w.trim_end_matches('.').split('.').collect();
+    letters.iter().all(|l| l.chars().count() == 1 && l.chars().all(char::is_alphabetic))
+}
+
+fn ends_sentence(word: &str) -> bool {
+    let w = word.trim_end_matches(['"', '”', '’', '\'', ')', ']']);
+    (w.ends_with('.') || w.ends_with('?') || w.ends_with('!')) && !is_abbreviation(w)
+}
+
+/// Split a page into sentences, keeping where each one sits so it can be highlighted.
+/// Displayed equations (and their numbers) are sentences of their own; headings and
+/// paragraphs always start a new sentence.
+pub fn page_sentences(p: &PageLayout) -> Vec<Sentence> {
+    let lines = page_lines(p);
+    let mut out: Vec<Sentence> = Vec::new();
+    // Tokens of the current sentence, with the index of the line they're on.
+    let mut cur: Vec<(usize, &Token)> = Vec::new();
+    let mut pending_end = false;
+    let finish = |cur: &mut Vec<(usize, &Token)>, out: &mut Vec<Sentence>| {
+        if cur.is_empty() {
+            return;
+        }
+        let mut parts: Vec<Part> = Vec::new();
+        for (k, (li, t)) in cur.iter().enumerate() {
+            // Words are separated by a space, and so are lines.
+            let space = k > 0 && (t.space_before || cur[k - 1].0 != *li);
+            if t.math {
+                if space {
+                    match parts.last_mut() {
+                        Some(Part::Text { t }) => t.push(' '),
+                        _ => parts.push(Part::Text { t: " ".into() }),
+                    }
+                }
+                parts.push(Part::Math { m: t.text.clone(), d: false });
+            } else {
+                let piece = if space { format!(" {}", t.text) } else { t.text.clone() };
+                match parts.last_mut() {
+                    Some(Part::Text { t }) => t.push_str(&piece),
+                    _ => parts.push(Part::Text { t: piece }),
+                }
+            }
+        }
+        let mut boxes: Vec<(usize, [f64; 4])> = Vec::new();
+        for (li, t) in cur.iter() {
+            match boxes.last_mut() {
+                Some((l, b)) if l == li => {
+                    b[0] = b[0].min(t.x0);
+                    b[1] = b[1].min(t.bottom);
+                    b[2] = b[2].max(t.x1);
+                    b[3] = b[3].max(t.top);
+                }
+                _ => boxes.push((*li, [t.x0, t.bottom, t.x1, t.top])),
+            }
+        }
+        out.push(Sentence { parts, boxes: boxes.into_iter().map(|(_, b)| b).collect() });
+        cur.clear();
+    };
+    let mut prev_y: Option<(f64, f64)> = None;
+    for (li, l) in lines.iter().enumerate() {
+        if l.is_display() {
+            finish(&mut cur, &mut out);
+            pending_end = false;
+            let maths: Vec<&Token> = l.tokens.iter().filter(|t| t.math).collect();
+            let b = maths.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, t| [b[0].min(t.x0), b[1].min(t.bottom), b[2].max(t.x1), b[3].max(t.top)]);
+            out.push(Sentence { parts: vec![Part::Math { m: l.maths(), d: true }], boxes: vec![b] });
+            let label: Vec<(usize, &Token)> = l.tokens.iter().filter(|t| !t.math).map(|t| (li, t)).collect();
+            if !label.is_empty() {
+                cur = label;
+                finish(&mut cur, &mut out);
+            }
+            prev_y = None;
+            continue;
+        }
+        if paragraph_break(prev_y, l) {
+            finish(&mut cur, &mut out);
+            pending_end = false;
+        }
+        for t in &l.tokens {
+            if pending_end {
+                // "e.g. the" or a decimal that ended a line: a lowercase word continues the sentence.
+                let continues = !t.math && t.text.chars().next().is_some_and(|c| c.is_lowercase());
+                if !continues {
+                    finish(&mut cur, &mut out);
+                }
+                pending_end = false;
+            }
+            cur.push((li, t));
+            if !t.math && ends_sentence(&t.text) {
+                pending_end = true;
+            }
+        }
+        prev_y = Some((l.y, l.size));
+    }
+    finish(&mut cur, &mut out);
     out
 }
 
@@ -765,6 +954,33 @@ mod tests {
 
     fn g(x: f64, y: f64, size: f64, text: &str) -> Glyph {
         Glyph { x, y, size, adv: 0.55 * size, text: text.into(), space_before: false }
+    }
+
+    #[test]
+    fn splits_sentences_and_keeps_their_boxes() {
+        // Two sentences on one line, the second running onto the next line, then an equation.
+        let mut glyphs = Vec::new();
+        let mut put = |text: &str, x: f64, y: f64| {
+            let mut x = x;
+            for (k, w) in text.split(' ').enumerate() {
+                for (i, c) in w.chars().enumerate() {
+                    glyphs.push(Glyph { space_before: k > 0 && i == 0, ..g(x, y, 12.0, &c.to_string()) });
+                    x += 6.6;
+                }
+                x += 3.3;
+            }
+        };
+        put("Hi there. See e.g. this", 72.0, 700.0);
+        put("line. End", 72.0, 686.0);
+        glyphs.push(g(200.0, 650.0, 12.0, "𝑥𝑥"));
+        glyphs.push(g(208.0, 650.0, 12.0, "="));
+        glyphs.push(g(218.0, 650.0, 12.0, "1"));
+        let s = page_sentences(&PageLayout { glyphs, bars: vec![] });
+        let texts: Vec<String> = s.iter().map(|x| x.plain()).collect();
+        assert_eq!(texts, vec!["Hi there.", "See e.g. this line.", "End", "x=1"]);
+        assert_eq!(s[1].boxes.len(), 2, "spans two lines");
+        assert!(s[1].boxes[0][0] > 100.0, "starts mid-line");
+        assert_eq!(s[3].parts, vec![Part::Math { m: "x=1".into(), d: true }]);
     }
 
     #[test]

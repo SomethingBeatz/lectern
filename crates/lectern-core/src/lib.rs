@@ -113,6 +113,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/docs/{id}", get(get_doc).patch(rename).delete(delete_doc))
         .route("/api/docs/{id}/original", get(get_original))
         .route("/api/docs/{id}/files/{*path}", get(get_media))
+        .route("/api/docs/{id}/readalong", get(get_readalong))
+        .route("/api/docs/{id}/pages/{page}", get(get_page_image))
         .route("/api/docs/{id}/enhance", post(start_enhance))
         .route("/api/chat", post(chat))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
@@ -628,6 +630,67 @@ async fn get_media(State(st): State<Shared>, Path((id, path)): Path<(String, Str
         return Err(not_found());
     }
     file_response(&target, None)
+}
+
+/// Cached read-along data; the version in the name lets a better splitter replace old files.
+const READALONG_FILE: &str = "readalong-v1.json";
+/// Width of rendered page images, in pixels (sharp on high-resolution screens).
+const PAGE_WIDTH: f64 = 1400.0;
+
+/// Sentences and their positions on the original pages, built on first use.
+async fn get_readalong(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Response> {
+    let dir = st.lib.dir(&id).ok_or_else(not_found)?;
+    let meta = st.lib.read(&id)?;
+    if meta.kind != "pdf" {
+        return Err(not_found());
+    }
+    let cached = dir.join(READALONG_FILE);
+    if !cached.is_file() {
+        let src = dir.join(&meta.file);
+        let data = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>> {
+            let bytes = std::fs::read(src)?;
+            Ok(match convert::pdf_readalong(&bytes) {
+                Some(v) => Some(serde_json::to_vec(&v)?),
+                None => None,
+            })
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+        let Some(data) = data else {
+            return Err(AppError(StatusCode::NOT_FOUND, "This PDF has no text to read along with.".into()));
+        };
+        let tmp = dir.join(format!("{READALONG_FILE}.tmp"));
+        std::fs::write(&tmp, &data).map_err(anyhow::Error::from)?;
+        std::fs::rename(&tmp, &cached).map_err(anyhow::Error::from)?;
+    }
+    file_response(&cached, None)
+}
+
+/// One page of the original PDF as an image, rendered on first use and cached.
+async fn get_page_image(State(st): State<Shared>, Path((id, page)): Path<(String, usize)>) -> ApiResult<Response> {
+    let dir = st.lib.dir(&id).ok_or_else(not_found)?;
+    let meta = st.lib.read(&id)?;
+    if meta.kind != "pdf" || page == 0 || meta.pages.is_some_and(|n| page > n) {
+        return Err(not_found());
+    }
+    let cached = dir.join("pages").join(format!("p{page}.png"));
+    if !cached.is_file() {
+        let src = dir.join(&meta.file);
+        let png = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>> {
+            let bytes = std::fs::read(src)?;
+            Ok(crate::pdfimages::render_page(&bytes, page, PAGE_WIDTH))
+        })
+        .await
+        .map_err(anyhow::Error::from)??
+        .ok_or_else(not_found)?;
+        std::fs::create_dir_all(dir.join("pages")).map_err(anyhow::Error::from)?;
+        let tmp = cached.with_extension("tmp");
+        std::fs::write(&tmp, &png).map_err(anyhow::Error::from)?;
+        std::fs::rename(&tmp, &cached).map_err(anyhow::Error::from)?;
+    }
+    let mut resp = file_response(&cached, None)?;
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=604800"));
+    Ok(resp)
 }
 
 async fn start_enhance(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Meta>> {

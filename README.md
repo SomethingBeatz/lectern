@@ -5,6 +5,7 @@ A study reader for **PDFs, Word documents and LaTeX** that renders maths properl
 - **Import many files at once.** Drag and drop PDFs, `.docx`, `.tex`, Markdown or text files into a library.
 - **Real maths everywhere.** Word equation-editor maths, typed LaTeX (`$x^2$`, `$$…$$`, `\(…\)`), and `.tex` files all render with KaTeX. Maths in PDFs saved from Word is rebuilt as LaTeX offline. AI can transcribe any PDF, including scans.
 - **Read aloud.** Click any paragraph to start reading from there. Equations are spoken naturally ("x equals the fraction with numerator negative b plus or minus the square root of…") using Speech Rule Engine, with a *Precise* mode for exact structure. You can change the speed and voice, and highlight any text to hear just that part.
+- **Read along with the original PDF.** PDFs open on their original pages, pictures and layout included. The sentence being read is highlighted on the page, and you can click any sentence to start from there. Speech uses the rebuilt text, so equations are read properly. Repeated headers and footers are skipped.
 - **Study assistant.** Ask questions about one document or tick several to use them together. Quick actions: summarise, explain the equations, quiz me, flashcards, explain simply. Select a passage and press **Explain**. Answers render with LaTeX and can be read aloud too.
 - **Easy on the eyes.** Light and dark themes, adjustable text size, and a choice of serif, sans or Atkinson Hyperlegible fonts.
 
@@ -140,7 +141,9 @@ crates/lectern-core/     the backend (library), served over HTTP by both apps
   src/claude.rs          Claude API: PDF → Markdown/LaTeX transcription, study-assistant chat
   src/openai.rs          the same for OpenAI-format services (OpenAI, Gemini, OpenRouter, custom)
   src/settings.rs        which AI service is used, with a saved key and model for each
-  src/pdfmath.rs         offline: rebuilds equations from a PDF's text layer as LaTeX
+  src/pdfmath.rs         offline: rebuilds equations from a PDF's text layer as LaTeX, and
+                         splits pages into sentences with their positions (read along)
+  src/pdfimages.rs       renders PDF pages and cuts out their pictures (hayro)
   src/storage.rs         the document library on disk
 crates/lectern-server/   self-hosted server binary (used by the Docker image)
 desktop/                 Tauri desktop app: starts the backend on 127.0.0.1 with a random

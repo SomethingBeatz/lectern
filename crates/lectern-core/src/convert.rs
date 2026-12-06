@@ -181,6 +181,71 @@ pub fn pdf_layout(bytes: &[u8], doc_dir: &Path) -> Option<PdfLayout> {
     Some(PdfLayout { markdown: md, has_maths: layout.iter().any(page_has_maths), pictures })
 }
 
+/// Data for reading along on the original pages: each page's size, and every sentence
+/// with its text (and equations as LaTeX) and the boxes it covers, as fractions of the
+/// page (x, y from the top-left, width, height). Repeated headers and footers are marked
+/// `skip`. `None` if the PDF has no text layer.
+pub fn pdf_readalong(bytes: &[u8]) -> Option<serde_json::Value> {
+    use hayro::kurbo::Point;
+    let layout = crate::pdfmath::layout(bytes)?;
+    let frames = crate::pdfimages::page_frames(bytes)?;
+    if layout.iter().all(|p| p.glyphs.is_empty()) {
+        return None;
+    }
+    struct S {
+        page: usize,
+        parts: Vec<crate::pdfmath::Part>,
+        rects: Vec<[f64; 4]>,
+        key: String,
+        edge: bool,
+    }
+    let digits = Regex::new(r"[0-9\s]+").unwrap();
+    let mut all: Vec<S> = Vec::new();
+    for (i, (page, (to_page, w, h))) in layout.iter().zip(&frames).enumerate() {
+        for s in crate::pdfmath::page_sentences(page) {
+            let rects: Vec<[f64; 4]> = s
+                .boxes
+                .iter()
+                .map(|b| {
+                    let p0 = *to_page * Point::new(b[0], b[1]);
+                    let p1 = *to_page * Point::new(b[2], b[3]);
+                    let (x0, x1) = (p0.x.min(p1.x).max(0.0), p0.x.max(p1.x).min(*w));
+                    let (y0, y1) = (p0.y.min(p1.y).max(0.0), p0.y.max(p1.y).min(*h));
+                    // A little padding so the highlight doesn't touch the letters.
+                    let pad = 1.5;
+                    let (x0, y0, x1, y1) = ((x0 - pad).max(0.0), (y0 - pad).max(0.0), (x1 + pad).min(*w), (y1 + pad).min(*h));
+                    [x0 / w, y0 / h, (x1 - x0) / w, (y1 - y0) / h]
+                })
+                .filter(|r| r[2] > 0.0 && r[3] > 0.0)
+                .collect();
+            if rects.is_empty() {
+                continue;
+            }
+            let top = rects.iter().map(|r| r[1]).fold(1.0, f64::min);
+            let bottom = rects.iter().map(|r| r[1] + r[3]).fold(0.0, f64::max);
+            let key = digits.replace_all(&s.plain().to_lowercase(), " ").trim().to_string();
+            all.push(S { page: i + 1, parts: s.parts, rects, key, edge: top < 0.1 || bottom > 0.9 });
+        }
+    }
+    // Headers and footers: the same text near the top or bottom of many pages.
+    let mut pages_with: std::collections::HashMap<&str, std::collections::HashSet<usize>> = Default::default();
+    for s in all.iter().filter(|s| s.edge && !s.key.is_empty()) {
+        pages_with.entry(s.key.as_str()).or_default().insert(s.page);
+    }
+    let many = (layout.len() / 3).max(3);
+    let repeated: std::collections::HashSet<String> =
+        pages_with.into_iter().filter(|(_, p)| p.len() >= many).map(|(k, _)| k.to_string()).collect();
+    let sentences: Vec<_> = all
+        .iter()
+        .map(|s| {
+            let skip = s.edge && (repeated.contains(&s.key) || s.key.is_empty());
+            serde_json::json!({"page": s.page, "parts": s.parts, "rects": s.rects, "skip": skip})
+        })
+        .collect();
+    let pages: Vec<_> = frames.iter().map(|(_, w, h)| serde_json::json!({"w": w, "h": h})).collect();
+    Some(serde_json::json!({"pages": pages, "sentences": sentences}))
+}
+
 /// Point `media/...` image links in converted HTML at the document's file route.
 pub fn link_media(html: &str, doc_id: &str) -> String {
     MEDIA_SRC.replace_all(html, format!(r#"src="/api/docs/{doc_id}/files/$1""#).as_str()).into_owned()
