@@ -379,17 +379,18 @@ raBox.addEventListener("click", (e) => {
 /* ======================================================== read aloud */
 const Reader = {
   blocks: [], index: 0, playing: false, run: 0, unit: "paragraph", list: null,
+  texts: null, // spoken text of every block (for Gemini voices), with the maths style it was made in
 
   /* Read a prepared list instead of the article: { blocks, unit, mark(i, playing) }. */
   prepareList(list) {
     this.stop();
-    this.list = list; this.blocks = list.blocks; this.unit = list.unit; this.index = 0;
+    this.list = list; this.blocks = list.blocks; this.unit = list.unit; this.index = 0; this.texts = null;
     this.status();
   },
 
   prepare(article) {
     this.stop();
-    this.list = null; this.unit = "paragraph";
+    this.list = null; this.unit = "paragraph"; this.texts = null;
     const sel = "p, li, h1, h2, h3, h4, h5, h6, td, th, pre, blockquote, dt, dd, figcaption";
     this.blocks = [...article.querySelectorAll(sel)].filter((el) =>
       !el.querySelector(sel) && !el.closest(".page-marker") && el.textContent.trim());
@@ -418,19 +419,87 @@ const Reader = {
 
   async play(from = this.index) {
     Speech.cancel();
+    Speech.unlock();
     const run = ++this.run;
     this.playing = true;
-    for (let i = from; i < this.blocks.length; i++) {
-      this.index = i; this.mark(i); this.status();
-      const text = await Speech.nodeToText(this.blocks[i]);
-      if (run !== this.run) return;
-      const finished = await Speech.speak(text);
-      if (!finished || run !== this.run) return;
+    try {
+      if (Speech.engine() === "gemini") {
+        if (!(await this.playBatched(from, run))) return;
+      } else {
+        let next = Speech.nodeToText(this.blocks[from]);
+        for (let i = from; i < this.blocks.length; i++) {
+          this.index = i; this.mark(i); this.status();
+          const text = await next;
+          if (run !== this.run) return;
+          // Make the next part's audio while this one plays.
+          next = i + 1 < this.blocks.length ? Speech.nodeToText(this.blocks[i + 1]) : null;
+          next?.then((t) => run === this.run && Speech.prefetch(t));
+          const finished = await Speech.speak(text);
+          if (!finished || run !== this.run) return;
+        }
+      }
+    } catch (e) {
+      if (run === this.run) this.fail(e);
+      return;
     }
     this.playing = false; this.index = 0;
     this.blocks.forEach((b) => b.classList.remove("speaking"));
     this.list?.mark(-1, false);
     this.status("Finished reading");
+  },
+
+  /* Gemini voices: a few long requests rather than one per sentence (free tiers allow
+   * only a handful a day). The highlight follows by how far through the audio we are. */
+  async playBatched(from, run) {
+    const style = store.get("mathStyle", "clearspeak");
+    if (this.texts?.style !== style) {
+      this.status("Preparing the Gemini voice…");
+      const texts = [];
+      for (const b of this.blocks) texts.push(await Speech.nodeToText(b));
+      if (run !== this.run) return false;
+      this.texts = { style, list: texts };
+    }
+    const texts = this.texts.list;
+    // Batches always start at the same places, so a saved clip is found again.
+    const batches = [];
+    for (let i = 0; i < texts.length;) {
+      let end = i + 1, len = texts[i].length;
+      while (end < texts.length && len + texts[end].length < 1500) len += texts[end++].length;
+      batches.push([i, end]);
+      i = end;
+    }
+    const joined = ([a, b]) => texts.slice(a, b).join("\n\n");
+    let b = batches.findIndex(([a, e]) => from >= a && from < e);
+    let next = Speech.clip(joined(batches[b]));
+    for (; b < batches.length; b++) {
+      const [start, end] = batches[b];
+      // Where each block starts in the batch, as a share of its length.
+      const text = joined(batches[b]);
+      const starts = [];
+      let pos = 0;
+      for (let i = start; i < end; i++) { starts.push(pos / text.length); pos += texts[i].length + 2; }
+      const first = Math.max(from, start);
+      this.index = first; this.mark(first);
+      this.status("Getting the Gemini voice…");
+      const blob = await next;
+      if (run !== this.run) return false;
+      if (b + 1 < batches.length) { next = Speech.clip(joined(batches[b + 1])); next.catch(() => {}); }
+      this.status();
+      const onTime = (frac) => {
+        let k = starts.length - 1;
+        while (k > 0 && starts[k] > frac) k--;
+        if (start + k !== this.index && start + k >= first) { this.index = start + k; this.mark(this.index); this.status(); }
+      };
+      const finished = await Speech.playClip(blob, { from: starts[first - start], onTime });
+      if (!finished || run !== this.run) return false;
+    }
+    return true;
+  },
+
+  fail(e) {
+    this.run++; Speech.cancel(); this.playing = false; this.mark(this.index);
+    this.status("Couldn't read aloud");
+    toast(e.message);
   },
 
   pause() { this.run++; Speech.cancel(); this.playing = false; this.mark(this.index); this.status(); },
@@ -444,12 +513,13 @@ const Reader = {
   /* Speak an arbitrary node (selection or chat reply). */
   async speakNode(node, label, onDone) {
     this.stop();
+    Speech.unlock();
     const run = ++this.run;
     this.status(label);
     const text = await Speech.nodeToText(node);
     if (run !== this.run) return;
     $("#player").classList.add("playing");
-    await Speech.speak(text);
+    try { await Speech.speak(text); } catch (e) { if (run === this.run) this.fail(e); }
     if (run === this.run) { $("#player").classList.remove("playing"); this.status(); }
     onDone?.();
   },
@@ -472,19 +542,38 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* voice + speed + maths style */
+/* Voices: natural (offline), Gemini (with a Gemini key) and this computer's own. */
+let geminiVoices = false;
 function fillVoices() {
   const sel = $("#p-voice");
-  const vs = Speech.voices();
+  const opt = (value, label) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`;
+  const system = Speech.voices();
+  let html = `<optgroup label="Natural voices (offline, free)">${Speech.KOKORO.map(([id, name, accent]) => opt(`kokoro:${id}`, `${name} · ${accent}`)).join("")}</optgroup>`;
+  if (geminiVoices) html += `<optgroup label="Gemini voices (uses your Gemini key)">${Speech.GEMINI.map(([name, tone]) => opt(`gemini:${name}`, `${name} · ${tone}`)).join("")}</optgroup>`;
+  if (system.length) html += `<optgroup label="This computer">${system.map((v) => opt(v.voiceURI, `${v.name} (${v.lang})`)).join("")}</optgroup>`;
+  sel.innerHTML = html;
   const saved = store.get("voice", null);
-  sel.innerHTML = vs.map((v) => `<option value="${escapeHtml(v.voiceURI)}">${escapeHtml(v.name)} (${v.lang})</option>`).join("");
-  if (saved && vs.some((v) => v.voiceURI === saved)) sel.value = saved;
+  const has = (v) => [...sel.options].some((o) => o.value === v);
+  // Keep the saved voice; otherwise the computer's own default (no download needed).
+  sel.value = saved && has(saved) ? saved : (system[0]?.voiceURI ?? sel.options[0]?.value ?? "");
   Speech.prefs.voiceURI = sel.value || null;
 }
-if (Speech.supported) {
+async function refreshVoices() {
+  try { geminiVoices = !!(await api("/api/settings")).speech?.gemini; } catch { /* keep what we had */ }
   fillVoices();
-  speechSynthesis.onvoiceschanged = fillVoices;
 }
-$("#p-voice").onchange = (e) => { Speech.prefs.voiceURI = e.target.value; store.set("voice", e.target.value); if (Reader.playing) Reader.play(); };
+fillVoices();
+refreshVoices();
+if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = fillVoices;
+Speech.onStatus = (text) => Reader.status(text ?? undefined);
+$("#p-voice").onchange = (e) => {
+  Speech.prefs.voiceURI = e.target.value; store.set("voice", e.target.value);
+  if (Speech.engine() === "kokoro" && !store.get("kokoroUsed", false)) {
+    toast("The first time, the natural voice downloads once (about 90 MB). After that it works offline.");
+    store.set("kokoroUsed", true);
+  }
+  if (Reader.playing) Reader.play();
+};
 $("#p-rate").value = String(store.get("rate", 1));
 Speech.prefs.rate = +$("#p-rate").value;
 $("#p-rate").onchange = (e) => { Speech.prefs.rate = +e.target.value; store.set("rate", +e.target.value); if (Reader.playing) Reader.play(); };
@@ -815,6 +904,7 @@ $("#settings-save").onclick = async (e) => {
     const s = await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(formBody()) });
     setAI(s);
     $("#settings").close();
+    refreshVoices();
     toast(`Connected to ${s.provider_label}. The study assistant is ready.`);
     if (state.currentId) openDoc(state.currentId, { keepScroll: true });
   } catch (err) {

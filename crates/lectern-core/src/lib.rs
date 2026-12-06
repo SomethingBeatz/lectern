@@ -7,6 +7,7 @@ pub mod openai;
 pub mod pdfimages;
 pub mod pdfmath;
 pub mod settings;
+mod tts;
 pub mod storage;
 
 use std::path::PathBuf;
@@ -65,6 +66,7 @@ pub struct AppState {
     pandoc: Pandoc,
     claude: Claude,
     openai: OpenAi,
+    tts: tts::Tts,
     /// AI service settings (keys from Settings, or environment variables when self-hosting).
     ai: RwLock<AiSettings>,
     data_dir: PathBuf,
@@ -94,6 +96,7 @@ impl AppState {
             pandoc: Pandoc::new(&cfg.data_dir)?,
             claude: Claude::new(),
             openai: OpenAi::new(),
+            tts: tts::Tts::new(),
             ai: RwLock::new(AiSettings::load(&cfg.data_dir)),
             data_dir: cfg.data_dir,
             password: cfg.password.filter(|p| !p.is_empty()),
@@ -130,8 +133,10 @@ pub fn router(state: Shared) -> Router {
         .route("/api/docs/{id}/enhance", post(start_enhance))
         .route("/api/chat", post(chat))
         .route("/api/update", post(check_for_update))
+        .route("/api/tts", post(speak))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .layer(middleware::from_fn_with_state(state.clone(), gate))
+        .layer(middleware::map_response(isolate))
         .with_state(state)
 }
 
@@ -170,6 +175,16 @@ type ApiResult<T> = Result<T, AppError>;
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Cross-origin isolation lets the offline natural voice use several processor cores
+/// (it's several times faster). Everything the page loads is either from Lectern itself
+/// or fetched with CORS, so nothing else changes.
+async fn isolate(mut res: Response) -> Response {
+    let h = res.headers_mut();
+    h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
+    h.insert("cross-origin-embedder-policy", HeaderValue::from_static("require-corp"));
+    res
 }
 
 async fn gate(State(st): State<Shared>, req: Request, next: Next) -> Response {
@@ -476,7 +491,38 @@ async fn get_settings(State(st): State<Shared>) -> Json<serde_json::Value> {
         })
         .collect();
     let app = st.updates.as_ref().map(|u| json!({"version": u.version}));
-    Json(json!({"active": ai.active, "providers": providers, "app": app}))
+    // Gemini voices need a Gemini key, whichever service the assistant uses.
+    let speech = json!({"gemini": ai.key_for("gemini").is_some()});
+    Json(json!({"active": ai.active, "providers": providers, "app": app, "speech": speech}))
+}
+
+#[derive(Deserialize)]
+struct SpeakForm {
+    text: String,
+    voice: String,
+}
+
+/// Read a passage aloud in a Gemini voice (WAV). Saved clips are reused.
+async fn speak(State(st): State<Shared>, Json(f): Json<SpeakForm>) -> ApiResult<Response> {
+    let text = f.text.trim();
+    if text.is_empty() || text.chars().count() > tts::MAX_CHARS {
+        return Err(bad("Nothing to read, or too much at once."));
+    }
+    if f.voice.is_empty() || f.voice.len() > 32 || !f.voice.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err(bad("Unknown voice."));
+    }
+    let Some((key, base_url)) = st.ai.read().await.key_for("gemini") else {
+        return Err(bad("Gemini voices need a Gemini API key. Add one in Settings (it's free)."));
+    };
+    let audio = st
+        .tts
+        .speak(&base_url, &key, &f.voice, text, &st.data_dir.join("speech"))
+        .await
+        .map_err(|e| match e {
+            ApiError::Auth => bad("Your Gemini API key was not accepted. Update it in Settings."),
+            other => bad(other.to_string()),
+        })?;
+    Ok(([(header::CONTENT_TYPE, "audio/wav"), (header::CACHE_CONTROL, "private, max-age=604800")], audio).into_response())
 }
 
 /// Desktop app: check for an update now. The app shows the result in a native dialog.
@@ -879,6 +925,26 @@ mod tests {
         assert_eq!(settings["app"]["version"], "9.8.7");
         assert_eq!(post(&desktop).await.unwrap().status(), StatusCode::ACCEPTED);
         assert!(requests.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn gemini_voices_need_a_key_and_isolate_the_page() {
+        let app = app(None, None);
+        let post = |body: &str| {
+            Request::post("/api/tts").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+        };
+        let res = app.clone().oneshot(post(r#"{"text":"Hello.","voice":"Kore"}"#)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("Gemini API key"));
+        let res = app.clone().oneshot(post(r#"{"text":"Hello.","voice":"../x"}"#)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        let settings = get(&app, "/api/settings", &[]).await;
+        assert_eq!(settings.headers()["cross-origin-embedder-policy"], "require-corp");
+        let body = axum::body::to_bytes(settings.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["speech"]["gemini"], false);
     }
 
     #[tokio::test]

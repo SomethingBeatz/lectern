@@ -58,7 +58,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         key_url: "https://aistudio.google.com/apikey",
         default_model: None,
         env_key: "GEMINI_API_KEY",
-        note: "Has a free tier with daily limits. Good at reading pages.",
+        note: "Has a free tier with daily limits. Good at reading pages. Also unlocks Gemini voices for reading aloud.",
     },
     ProviderInfo {
         id: "openrouter",
@@ -191,6 +191,15 @@ impl AiSettings {
             api_key,
             model,
         })
+    }
+
+    /// A service's key and address, even if no model is chosen (for Gemini voices).
+    pub fn key_for(&self, id: &str) -> Option<(String, String)> {
+        let info = provider(id)?;
+        let saved = self.providers.get(id).cloned().unwrap_or_default();
+        let key = nonempty(saved.api_key)?;
+        let base = nonempty(saved.base_url).or(info.base_url.map(str::to_string))?;
+        Some((key, base))
     }
 
     pub fn active(&self) -> Option<Active> {
