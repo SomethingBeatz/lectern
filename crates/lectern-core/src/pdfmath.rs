@@ -527,6 +527,7 @@ fn mode(v: &[f64]) -> f64 {
 
 // ------------------------------------------------------------------ pages
 
+#[derive(Clone)]
 enum Item {
     Text(Glyph),
     Math { latex: String, x: f64, right: f64, y: f64, size: f64, bottom: f64, top: f64, space_before: bool },
@@ -676,7 +677,89 @@ fn page_items(p: &PageLayout) -> Vec<Item> {
         }
         i = j;
     }
-    items
+    text_scripts(items)
+}
+
+/// Powers and subscripts typed in ordinary text ("x2" with a small raised 2) become maths,
+/// so they read as "x squared". Only after a one-letter symbol, a bracket or a number:
+/// a footnote mark after a word ("lens1") is left alone.
+fn text_scripts(items: Vec<Item>) -> Vec<Item> {
+    let glyph = |it: &Item| match it {
+        Item::Text(g) => Some(g.clone()),
+        Item::Math { .. } => None,
+    };
+    let script_char = |t: &str| t.chars().count() == 1 && t.chars().all(|c| c.is_ascii_alphanumeric() || "+-−–".contains(c));
+    let mut out: Vec<Item> = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        // `b` is the last full-size glyph; is items[i] a script attached to it?
+        let (Some(b), Some(g)) = (out.last().and_then(glyph), glyph(&items[i])) else {
+            out.push(items[i].clone());
+            i += 1;
+            continue;
+        };
+        let attached = |g: &Glyph| {
+            !g.space_before && g.size < 0.85 * b.size && g.x - b.right() < 0.4 * b.size && script_char(&g.text) && b.size > 0.0
+        };
+        let raised = |g: &Glyph| g.y - b.y > 0.15 * b.size && g.y - b.y < 0.7 * b.size;
+        let lowered = |g: &Glyph| b.y - g.y > 0.08 * b.size && b.y - g.y < 0.5 * b.size;
+        let up = raised(&g);
+        if !attached(&g) || !(up || lowered(&g)) {
+            out.push(items[i].clone());
+            i += 1;
+            continue;
+        }
+        // The script: this glyph and the next ones at the same height (up to 3).
+        let mut j = i;
+        let mut script = Vec::new();
+        while j < items.len() && script.len() < 3 {
+            match glyph(&items[j]) {
+                Some(s) if (j == i || !s.space_before) && s.size < 0.85 * b.size && script_char(&s.text) && (s.y - g.y).abs() < 0.15 * b.size => {
+                    script.push(s);
+                    j += 1;
+                }
+                _ => break,
+            }
+        }
+        // The base: the end of the word before it, if it's a one-letter symbol, a number or ")".
+        let mut k = out.len();
+        while let Some(Item::Text(t)) = k.checked_sub(1).map(|p| &out[p]) {
+            if t.size < 0.85 * b.size {
+                break;
+            }
+            k -= 1;
+            if t.space_before {
+                break;
+            }
+        }
+        let word: Vec<Glyph> = out[k..].iter().filter_map(glyph).collect();
+        let lead = word.iter().take_while(|w| matches!(w.text.as_str(), "(" | "[" | "-" | "−" | "–" | "=")).count();
+        let base = &word[lead..];
+        let base_text: String = base.iter().map(|w| w.text.as_str()).collect();
+        let is_symbol = base_text.chars().count() == 1 && base_text.chars().all(char::is_alphabetic);
+        let is_number = !base_text.is_empty() && base_text.chars().all(|c| c.is_ascii_digit() || c == '.') && base_text.chars().next().is_some_and(|c| c.is_ascii_digit());
+        // "21st": letters after a number are an ordinal, not a power.
+        let ordinal = is_number && script.iter().any(|s| s.text.chars().any(char::is_alphabetic));
+        if !(is_symbol || is_number || base_text == ")") || base.is_empty() || ordinal {
+            out.push(items[i].clone());
+            i += 1;
+            continue;
+        }
+        // A minus stuck to the base belongs to the maths: "-x²".
+        let neg = lead > 0 && matches!(word[lead - 1].text.as_str(), "-" | "−" | "–");
+        let lead = if neg { lead - 1 } else { lead };
+        let first = word[lead].clone();
+        let last = script.last().unwrap().clone();
+        let space_before = first.space_before;
+        out.truncate(k + lead);
+        let script_tex: String = script.iter().map(|s| text_latex(&s.text)).collect();
+        let latex = format!("{}{}{}{{{}}}", if neg { "-" } else { "" }, text_latex(&base_text), if up { "^" } else { "_" }, script_tex);
+        let bottom = (first.y - 0.22 * first.size).min(last.y - 0.22 * last.size);
+        let top = (first.y + 0.78 * first.size).max(last.y + 0.78 * last.size);
+        out.push(Item::Math { latex, x: first.x, right: last.right(), y: first.y, size: first.size, bottom, top, space_before });
+        i = j;
+    }
+    out
 }
 
 /// Group a page's items into lines of words and equations.
@@ -988,6 +1071,40 @@ mod tests {
         assert_eq!(s[1].boxes.len(), 2, "spans two lines");
         assert!(s[1].boxes[0][0] > 100.0, "starts mid-line");
         assert_eq!(s[4].parts, vec![Part::Math { m: "x=1".into(), d: true }]);
+    }
+
+    #[test]
+    fn small_raised_numbers_in_text_are_powers() {
+        // Ordinary text with Word-style superscripts: small glyphs raised (or lowered) a little.
+        let mut glyphs = Vec::new();
+        let mut x = 72.0;
+        let mut put = |t: &str, space: bool, small: bool, dy: f64| {
+            let size = if small { 8.0 } else { 12.0 };
+            for (i, c) in t.chars().enumerate() {
+                glyphs.push(Glyph { space_before: space && i == 0, ..g(x, 700.0 + dy, size, &c.to_string()) });
+                x += 0.55 * size;
+            }
+            x += 0.0;
+        };
+        put("so", false, false, 0.0);
+        put("y", true, false, 0.0);
+        put("=", true, false, 0.0);
+        put("-x", true, false, 0.0);
+        put("2", false, true, 4.0);
+        put("and", true, false, 0.0);
+        put("(1", true, false, 0.0);
+        put("+", true, false, 0.0);
+        put("r", true, false, 0.0);
+        put("0", false, true, -2.0);
+        put(")", false, false, 0.0);
+        put("10", true, false, 0.0);
+        put("-3", false, true, 4.0);
+        put("lens", true, false, 0.0);
+        put("1", false, true, 4.0);
+        put("21", true, false, 0.0);
+        put("st", false, true, 4.0);
+        let md = page_markdown(&PageLayout { glyphs, bars: vec![] }, &[]);
+        assert_eq!(md.trim(), "so y = $-x^{2}$ and (1 \\+ $r_{0}$) $10^{-3}$ lens1 21st");
     }
 
     #[test]
