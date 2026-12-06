@@ -38,6 +38,9 @@
       <button id="settings-btn" class="icon-btn" title="Settings" aria-label="Settings">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
       </button>
+      <button id="account-btn" class="icon-btn" title="Account" aria-label="Account" hidden>
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
+      </button>
       <button id="assistant-toggle" class="btn btn-accent" aria-pressed="true">
         <svg viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
         <span>Study assistant</span>
@@ -208,6 +211,45 @@
         <button id="settings-save" class="btn btn-accent" value="default">Save and use</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Account (browser version) -->
+  <dialog id="account" class="dialog">
+    <div class="account-body">
+      <div class="account-head">
+        <h2>Account</h2>
+        <p class="help">Signed in as <b id="account-name"></b><span id="account-admin" hidden> · admin</span></p>
+      </div>
+      <form id="password-form">
+        <h3>Change password</h3>
+        <label for="pw-current">Current password</label>
+        <input id="pw-current" type="password" autocomplete="current-password" required>
+        <label for="pw-new">New password <span class="help">(at least 8 characters)</span></label>
+        <input id="pw-new" type="password" autocomplete="new-password" minlength="8" required>
+        <p class="form-error" id="pw-error" role="alert" hidden></p>
+        <div class="dialog-actions"><button class="btn btn-ghost" type="submit">Change password</button></div>
+        <p class="help">Other devices signed in to this account will be signed out.</p>
+      </form>
+      <section id="users-section" hidden>
+        <h3>People</h3>
+        <p class="help">Each person has their own documents, conversations and AI keys.</p>
+        <ul class="user-list" id="user-list"></ul>
+        <form id="add-user-form" class="add-user">
+          <h3>Add a person</h3>
+          <label for="nu-name">Username</label>
+          <input id="nu-name" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+          <label for="nu-password">Password <span class="help">(tell them; they can change it)</span></label>
+          <input id="nu-password" type="text" autocomplete="off" minlength="8" required>
+          <label class="check"><input type="checkbox" id="nu-admin"> Admin (can manage people)</label>
+          <p class="form-error" id="nu-error" role="alert" hidden></p>
+          <div class="dialog-actions"><button class="btn btn-ghost" type="submit">Add</button></div>
+        </form>
+      </section>
+      <div class="dialog-actions account-actions">
+        <button class="btn btn-ghost" id="sign-out">Sign out</button>
+        <button class="btn btn-accent" id="account-close">Done</button>
+      </div>
+    </div>
   </dialog>
 
   <!-- Confirmation -->

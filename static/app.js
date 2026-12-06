@@ -61,6 +61,8 @@ function confirmDialog(title, message, okLabel = "OK") {
 
 async function api(path, opts = {}) {
   const res = await fetch(path, opts);
+  // Signed out (or the session ended): back to the sign-in page.
+  if (res.status === 401 && state.user) { location.reload(); throw new Error("Please sign in."); }
   if (!res.ok) {
     let msg = res.statusText;
     try { msg = (await res.json()).detail || msg; } catch { /* not JSON */ }
@@ -873,6 +875,83 @@ $("#new-chat").onclick = () => {
   closeHistory();
 };
 $("#selection-clear").onclick = () => { state.pendingSelection = null; $("#selection-chip").hidden = true; };
+
+/* ======================================================== account (browser version) */
+state.user = null;
+async function loadAccount() {
+  try {
+    const s = await api("/api/auth/state");
+    if (s.mode !== "accounts" || !s.user) return;
+    state.user = s.user;
+    $("#account-btn").hidden = false;
+    $("#account-btn").title = `Account (${s.user.username})`;
+  } catch { /* single library */ }
+}
+loadAccount();
+
+async function fillUsers() {
+  const list = $("#user-list");
+  let users = [];
+  try { users = await api("/api/users"); } catch (e) { list.innerHTML = `<li>${escapeHtml(e.message)}</li>`; return; }
+  list.innerHTML = users.map((u) => `
+    <li data-id="${u.id}">
+      <span class="who">${escapeHtml(u.username)} ${u.admin ? '<span class="badge">admin</span>' : ""}${u.id === state.user.id ? ' <span class="badge">(you)</span>' : ""}</span>
+      <button type="button" class="btn btn-ghost btn-sm" data-act="reset">New password</button>
+      ${u.id === state.user.id ? "" : '<button type="button" class="btn btn-ghost btn-sm" data-act="remove">Remove</button>'}
+    </li>`).join("");
+}
+
+$("#account-btn").onclick = () => {
+  $("#account-name").textContent = state.user.username;
+  $("#account-admin").hidden = !state.user.admin;
+  $("#users-section").hidden = !state.user.admin;
+  $("#pw-error").hidden = $("#nu-error").hidden = true;
+  $("#password-form").reset(); $("#add-user-form").reset();
+  if (state.user.admin) fillUsers();
+  $("#account").showModal();
+};
+$("#account-close").onclick = () => $("#account").close();
+$("#sign-out").onclick = async () => {
+  try { await fetch("/api/auth/logout", { method: "POST" }); } finally { location.reload(); }
+};
+$("#password-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("#pw-error").hidden = true;
+  try {
+    await api("/api/auth/password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ current: $("#pw-current").value, password: $("#pw-new").value }) });
+    e.target.reset();
+    toast("Password changed. Other devices have been signed out.");
+  } catch (err) { $("#pw-error").textContent = err.message; $("#pw-error").hidden = false; }
+};
+$("#add-user-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("#nu-error").hidden = true;
+  try {
+    const u = await api("/api/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: $("#nu-name").value, password: $("#nu-password").value, admin: $("#nu-admin").checked }) });
+    e.target.reset();
+    toast(`Added ${u.username}. They can sign in now.`);
+    fillUsers();
+  } catch (err) { $("#nu-error").textContent = err.message; $("#nu-error").hidden = false; }
+};
+$("#user-list").onclick = async (e) => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const li = btn.closest("li"), id = li.dataset.id, name = li.querySelector(".who").firstChild.textContent.trim();
+  if (btn.dataset.act === "remove") {
+    $("#account").close();
+    const ok = await confirmDialog(`Remove ${name}?`, "Their account, documents and conversations are deleted. This can't be undone.", "Remove");
+    $("#account").showModal();
+    if (!ok) return;
+    try { await api(`/api/users/${id}`, { method: "DELETE" }); toast(`Removed ${name}.`); fillUsers(); } catch (err) { toast(err.message); }
+  } else {
+    const pw = prompt(`New password for ${name} (at least 8 characters):`);
+    if (pw === null) return;
+    try {
+      await api(`/api/users/${id}/password`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: pw }) });
+      toast(`Password changed for ${name}. They've been signed out everywhere.`);
+    } catch (err) { toast(err.message); }
+  }
+};
 
 /* ======================================================== settings */
 const ai = { providers: [], active: null, models: {} };
