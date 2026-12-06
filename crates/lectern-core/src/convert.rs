@@ -97,8 +97,7 @@ impl Pandoc {
         html_args.push(name);
         let html = self.run(&html_args, cwd, None)?;
         let md = self.run(&["-f", reader, "-t", "markdown-raw_html", "--wrap=none", name], cwd, None)?;
-        let html = MEDIA_SRC.replace_all(&html, format!(r#"src="/api/docs/{doc_id}/files/$1""#).as_str());
-        Ok((html.into_owned(), md))
+        Ok((link_media(&html, doc_id), md))
     }
 
     /// Claude's Markdown transcription -> HTML, with page markers.
@@ -140,6 +139,166 @@ pub fn pdf_text(bytes: &[u8]) -> Result<(String, String)> {
         html.push_str("<p><em>No text found. This may be a scanned PDF. Use “Fix equations with AI” to read it.</em></p>");
     }
     Ok((html, md))
+}
+
+/// A PDF read from its layout: Markdown with equations rebuilt as LaTeX (see
+/// `pdfmath`) and the pictures cut out of the pages (see `pdfimages`).
+pub struct PdfLayout {
+    pub markdown: String,
+    pub has_maths: bool,
+    /// Saved pictures as (page, path relative to the document folder).
+    pub pictures: Vec<(usize, String)>,
+}
+
+/// Read a PDF's layout, saving its pictures under `doc_dir/media/`. `None` if the layout
+/// couldn't be read; the plain extraction is used then.
+pub fn pdf_layout(bytes: &[u8], doc_dir: &Path) -> Option<PdfLayout> {
+    use crate::pdfmath::{PageLayout, Picture, page_has_maths, page_markdown};
+    let layout = crate::pdfmath::layout(bytes)?;
+    let has_text: Vec<bool> = layout.iter().map(|p: &PageLayout| !p.glyphs.is_empty()).collect();
+    let images = crate::pdfimages::extract(bytes, &has_text);
+    let media = doc_dir.join("media");
+    let mut pictures: Vec<(usize, String)> = Vec::new();
+    let mut by_page: Vec<Vec<Picture>> = layout.iter().map(|_| Vec::new()).collect();
+    for (k, img) in images.into_iter().enumerate() {
+        let name = format!("media/pdf-p{}-{}.png", img.page, k + 1);
+        if std::fs::create_dir_all(&media).and_then(|_| std::fs::write(doc_dir.join(&name), &img.png)).is_err() {
+            continue;
+        }
+        if let Some(list) = by_page.get_mut(img.page - 1) {
+            list.push(Picture { top: img.top, bottom: img.bottom, path: name.clone() });
+            pictures.push((img.page, name));
+        }
+    }
+    let mut md = String::new();
+    if has_text.iter().all(|t| !t) {
+        md.push_str("*No text found: this looks like a scanned PDF, so read-aloud has nothing to read. Use “Fix equations with AI” to turn it into text.*\n\n");
+    }
+    for (i, page) in layout.iter().enumerate() {
+        md.push_str(&format!("[[PAGE {}]]\n\n", i + 1));
+        md.push_str(&page_markdown(page, &by_page[i]));
+    }
+    Some(PdfLayout { markdown: md, has_maths: layout.iter().any(page_has_maths), pictures })
+}
+
+/// Data for reading along on the original pages: each page's size, and every sentence
+/// with its text (and equations as LaTeX) and the boxes it covers, as fractions of the
+/// page (x, y from the top-left, width, height). Repeated headers and footers are marked
+/// `skip`. `None` if the PDF has no text layer.
+pub fn pdf_readalong(bytes: &[u8]) -> Option<serde_json::Value> {
+    use hayro::kurbo::Point;
+    let layout = crate::pdfmath::layout(bytes)?;
+    let frames = crate::pdfimages::page_frames(bytes)?;
+    if layout.iter().all(|p| p.glyphs.is_empty()) {
+        return None;
+    }
+    struct S {
+        page: usize,
+        parts: Vec<crate::pdfmath::Part>,
+        rects: Vec<[f64; 4]>,
+        key: String,
+        edge: bool,
+    }
+    let digits = Regex::new(r"[0-9\s]+").unwrap();
+    let mut all: Vec<S> = Vec::new();
+    for (i, (page, (to_page, w, h))) in layout.iter().zip(&frames).enumerate() {
+        for s in crate::pdfmath::page_sentences(page) {
+            let rects: Vec<[f64; 4]> = s
+                .boxes
+                .iter()
+                .map(|b| {
+                    let p0 = *to_page * Point::new(b[0], b[1]);
+                    let p1 = *to_page * Point::new(b[2], b[3]);
+                    let (x0, x1) = (p0.x.min(p1.x).max(0.0), p0.x.max(p1.x).min(*w));
+                    let (y0, y1) = (p0.y.min(p1.y).max(0.0), p0.y.max(p1.y).min(*h));
+                    // A little padding so the highlight doesn't touch the letters.
+                    let pad = 1.5;
+                    let (x0, y0, x1, y1) = ((x0 - pad).max(0.0), (y0 - pad).max(0.0), (x1 + pad).min(*w), (y1 + pad).min(*h));
+                    [x0 / w, y0 / h, (x1 - x0) / w, (y1 - y0) / h]
+                })
+                .filter(|r| r[2] > 0.0 && r[3] > 0.0)
+                .collect();
+            if rects.is_empty() {
+                continue;
+            }
+            let top = rects.iter().map(|r| r[1]).fold(1.0, f64::min);
+            let bottom = rects.iter().map(|r| r[1] + r[3]).fold(0.0, f64::max);
+            let key = digits.replace_all(&s.plain().to_lowercase(), " ").trim().to_string();
+            all.push(S { page: i + 1, parts: s.parts, rects, key, edge: top < 0.1 || bottom > 0.9 });
+        }
+    }
+    // Headers and footers: the same text near the top or bottom of many pages.
+    let mut pages_with: std::collections::HashMap<&str, std::collections::HashSet<usize>> = Default::default();
+    for s in all.iter().filter(|s| s.edge && !s.key.is_empty()) {
+        pages_with.entry(s.key.as_str()).or_default().insert(s.page);
+    }
+    let many = (layout.len() / 3).max(3);
+    let repeated: std::collections::HashSet<String> =
+        pages_with.into_iter().filter(|(_, p)| p.len() >= many).map(|(k, _)| k.to_string()).collect();
+    let sentences: Vec<_> = all
+        .iter()
+        .map(|s| {
+            let skip = s.edge && (repeated.contains(&s.key) || s.key.is_empty());
+            serde_json::json!({"page": s.page, "parts": s.parts, "rects": s.rects, "skip": skip})
+        })
+        .collect();
+    let pages: Vec<_> = frames.iter().map(|(_, w, h)| serde_json::json!({"w": w, "h": h})).collect();
+    Some(serde_json::json!({"pages": pages, "sentences": sentences}))
+}
+
+/// Point `media/...` image links in converted HTML at the document's file route.
+pub fn link_media(html: &str, doc_id: &str) -> String {
+    MEDIA_SRC.replace_all(html, format!(r#"src="/api/docs/{doc_id}/files/$1""#).as_str()).into_owned()
+}
+
+/// Put the PDF's pictures into an AI transcription: each page's pictures replace that
+/// page's `*[Figure: …]*` descriptions in order (the description is kept below the
+/// picture); pictures left over go at the end of their page.
+pub fn add_pictures_to_transcript(md: &str, pictures: &[(usize, String)]) -> String {
+    static PAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[PAGE (\d+)\]\]").unwrap());
+    static FIGURE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\*\[(?:Figure|Diagram|Image|Graph|Chart|Photo)[^\n]*\]\*\s*$").unwrap());
+    if pictures.is_empty() {
+        return md.to_string();
+    }
+    // Split into page sections: (page number, text).
+    let mut sections: Vec<(Option<usize>, String)> = Vec::new();
+    let mut last = 0;
+    let mut page = None;
+    for m in PAGE.captures_iter(md) {
+        let whole = m.get(0).unwrap();
+        sections.push((page, md[last..whole.start()].to_string()));
+        page = m[1].parse().ok();
+        last = whole.start();
+    }
+    sections.push((page, md[last..].to_string()));
+    let mut out = String::new();
+    for (page, text) in sections {
+        let Some(n) = page else {
+            out.push_str(&text);
+            continue;
+        };
+        let mut pics = pictures.iter().filter(|(p, _)| *p == n).map(|(_, path)| path).peekable();
+        let mut replaced = String::new();
+        let mut end = 0;
+        for f in FIGURE.find_iter(&text) {
+            let Some(path) = pics.next() else { break };
+            replaced.push_str(&text[end..f.start()]);
+            replaced.push_str(&format!("![]({path})\n\n{}", f.as_str()));
+            end = f.end();
+        }
+        replaced.push_str(&text[end..]);
+        let rest: Vec<_> = pics.collect();
+        if !rest.is_empty() {
+            let trimmed = replaced.trim_end().to_string();
+            replaced = trimmed;
+            for path in rest {
+                replaced.push_str(&format!("\n\n![]({path})"));
+            }
+            replaced.push_str("\n\n");
+        }
+        out.push_str(&replaced);
+    }
+    out
 }
 
 /// Render every page to PNG for services that read images rather than PDFs.
@@ -250,6 +409,15 @@ mod tests {
         let pngs = pdf_page_pngs(&sample_pdf(2)).unwrap();
         assert_eq!(pngs.len(), 2);
         assert_eq!(&pngs[0][1..4], b"PNG");
+    }
+
+    #[test]
+    fn puts_pictures_into_ai_transcripts() {
+        let md = "[[PAGE 1]]\n\nIntro\n\n*[Figure: a graph]*\n\nMore\n\n[[PAGE 2]]\n\nText";
+        let pics = vec![(1, "media/a.png".to_string()), (2, "media/b.png".to_string()), (2, "media/c.png".to_string())];
+        let out = add_pictures_to_transcript(md, &pics);
+        assert!(out.contains("![](media/a.png)\n\n*[Figure: a graph]*"), "{out}");
+        assert!(out.ends_with("Text\n\n![](media/b.png)\n\n![](media/c.png)\n\n"), "{out}");
     }
 
     #[test]

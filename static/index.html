@@ -77,6 +77,7 @@
           <div class="doc-title-row">
             <h1 id="doc-title" class="doc-title"></h1>
             <div class="seg" id="view-toggle" role="tablist" hidden>
+              <button role="tab" data-view="readalong" aria-selected="false" id="tab-readalong">Read along</button>
               <button role="tab" data-view="reader" aria-selected="true">Reader</button>
               <button role="tab" data-view="original" aria-selected="false">Original PDF</button>
             </div>
@@ -85,6 +86,7 @@
         </div>
         <div class="doc-scroll" id="doc-scroll">
           <article id="doc-content" class="doc-content" lang="en"></article>
+          <div id="doc-readalong" class="doc-readalong" hidden></div>
           <iframe id="doc-original" class="doc-original" title="Original PDF" hidden></iframe>
         </div>
       </section>
@@ -92,12 +94,12 @@
       <!-- Read-aloud player -->
       <div class="player" id="player" hidden>
         <div class="player-main">
-          <button id="p-prev" class="icon-btn" title="Previous paragraph" aria-label="Previous paragraph"><svg viewBox="0 0 24 24"><path d="M6 5v14M18 5l-9 7 9 7z"/></svg></button>
+          <button id="p-prev" class="icon-btn" title="Previous" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 5v14M18 5l-9 7 9 7z"/></svg></button>
           <button id="p-play" class="play-btn" title="Read aloud (Space)" aria-label="Read aloud">
             <svg class="i-play" viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></svg>
             <svg class="i-pause" viewBox="0 0 24 24"><path d="M7 4h4v16H7zM13 4h4v16h-4z"/></svg>
           </button>
-          <button id="p-next" class="icon-btn" title="Next paragraph" aria-label="Next paragraph"><svg viewBox="0 0 24 24"><path d="M18 5v14M6 5l9 7-9 7z"/></svg></button>
+          <button id="p-next" class="icon-btn" title="Next" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M18 5v14M6 5l9 7-9 7z"/></svg></button>
           <button id="p-stop" class="icon-btn" title="Stop" aria-label="Stop"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg></button>
         </div>
         <div class="player-status" id="p-status" aria-live="polite">Click any paragraph to start from there</div>

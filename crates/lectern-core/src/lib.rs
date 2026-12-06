@@ -4,6 +4,8 @@
 pub mod claude;
 pub mod convert;
 pub mod openai;
+pub mod pdfimages;
+pub mod pdfmath;
 pub mod settings;
 pub mod storage;
 
@@ -111,6 +113,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/docs/{id}", get(get_doc).patch(rename).delete(delete_doc))
         .route("/api/docs/{id}/original", get(get_original))
         .route("/api/docs/{id}/files/{*path}", get(get_media))
+        .route("/api/docs/{id}/readalong", get(get_readalong))
+        .route("/api/docs/{id}/pages/{page}", get(get_page_image))
         .route("/api/docs/{id}/enhance", post(start_enhance))
         .route("/api/chat", post(chat))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
@@ -260,17 +264,30 @@ async fn convert_doc(st: &Shared, id: &str) -> Result<()> {
     let src = dir.join(&meta.file);
     if meta.kind == "pdf" {
         let bytes = tokio::fs::read(&src).await?;
-        let (html, md, pages) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (st2, dir2, id2) = (st.clone(), dir.clone(), id.to_string());
+        let (html, md, pages, source) = tokio::task::spawn_blocking(move || -> Result<_> {
             let pages = convert::pdf_page_count(&bytes).ok();
+            // Text with its pictures, and equations rebuilt offline where the PDF has them.
+            if let Some(doc) = convert::pdf_layout(&bytes, &dir2) {
+                match st2.pandoc.markdown_to_html(&doc.markdown, &dir2) {
+                    Ok(html) => {
+                        let manifest: Vec<_> = doc.pictures.iter().map(|(page, path)| json!({"page": page, "path": path})).collect();
+                        std::fs::write(dir2.join(PICTURES_FILE), serde_json::to_vec(&manifest)?)?;
+                        let source = if doc.has_maths { "pdf-maths" } else { "pdf-text" };
+                        return Ok((convert::link_media(&html, &id2), doc.markdown, pages, source));
+                    }
+                    Err(e) => tracing::warn!("PDF layout couldn't be converted, using plain text: {e}"),
+                }
+            }
             let (html, md) = convert::pdf_text(&bytes)?;
-            Ok((html, md, pages))
+            Ok((html, md, pages, "pdf-text"))
         })
         .await??;
         std::fs::write(dir.join("content.html"), html)?;
         std::fs::write(dir.join("content.md"), md)?;
         st.lib.update(id, |m| {
             m.status = "ready".into();
-            m.source = Some("pdf-text".into());
+            m.source = Some(source.into());
             m.pages = pages;
         })?;
         if st.active_ai().await.is_some() {
@@ -289,6 +306,9 @@ async fn convert_doc(st: &Shared, id: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Pictures cut out of a PDF on import, as JSON [{page, path}], for placing in AI transcripts.
+const PICTURES_FILE: &str = "pdf-pictures.json";
 
 /// Re-read a PDF with the AI service so its maths becomes real LaTeX.
 async fn enhance_job(st: Shared, id: String) {
@@ -382,9 +402,19 @@ async fn enhance_doc(st: &Shared, id: &str) -> Result<()> {
         })
         .collect::<Vec<_>>()
         .join("\n\n");
+    // Keep the PDF's pictures: they go where the transcription describes a figure.
+    let pictures: Vec<(usize, String)> = std::fs::read(dir.join(PICTURES_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| Some((v["page"].as_u64()? as usize, v["path"].as_str()?.to_string())))
+        .collect();
+    let md = convert::add_pictures_to_transcript(&md, &pictures);
     let st2 = st.clone();
     let (md2, dir2) = (md.clone(), dir.clone());
     let html = tokio::task::spawn_blocking(move || st2.pandoc.markdown_to_html(&md2, &dir2)).await??;
+    let html = convert::link_media(&html, id);
     std::fs::write(dir.join("content.md"), md)?;
     std::fs::write(dir.join("content.html"), html)?;
     st.lib.update(id, |m| {
@@ -600,6 +630,67 @@ async fn get_media(State(st): State<Shared>, Path((id, path)): Path<(String, Str
         return Err(not_found());
     }
     file_response(&target, None)
+}
+
+/// Cached read-along data; the version in the name lets a better splitter replace old files.
+const READALONG_FILE: &str = "readalong-v1.json";
+/// Width of rendered page images, in pixels (sharp on high-resolution screens).
+const PAGE_WIDTH: f64 = 1400.0;
+
+/// Sentences and their positions on the original pages, built on first use.
+async fn get_readalong(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Response> {
+    let dir = st.lib.dir(&id).ok_or_else(not_found)?;
+    let meta = st.lib.read(&id)?;
+    if meta.kind != "pdf" {
+        return Err(not_found());
+    }
+    let cached = dir.join(READALONG_FILE);
+    if !cached.is_file() {
+        let src = dir.join(&meta.file);
+        let data = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>> {
+            let bytes = std::fs::read(src)?;
+            Ok(match convert::pdf_readalong(&bytes) {
+                Some(v) => Some(serde_json::to_vec(&v)?),
+                None => None,
+            })
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+        let Some(data) = data else {
+            return Err(AppError(StatusCode::NOT_FOUND, "This PDF has no text to read along with.".into()));
+        };
+        let tmp = dir.join(format!("{READALONG_FILE}.tmp"));
+        std::fs::write(&tmp, &data).map_err(anyhow::Error::from)?;
+        std::fs::rename(&tmp, &cached).map_err(anyhow::Error::from)?;
+    }
+    file_response(&cached, None)
+}
+
+/// One page of the original PDF as an image, rendered on first use and cached.
+async fn get_page_image(State(st): State<Shared>, Path((id, page)): Path<(String, usize)>) -> ApiResult<Response> {
+    let dir = st.lib.dir(&id).ok_or_else(not_found)?;
+    let meta = st.lib.read(&id)?;
+    if meta.kind != "pdf" || page == 0 || meta.pages.is_some_and(|n| page > n) {
+        return Err(not_found());
+    }
+    let cached = dir.join("pages").join(format!("p{page}.png"));
+    if !cached.is_file() {
+        let src = dir.join(&meta.file);
+        let png = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>> {
+            let bytes = std::fs::read(src)?;
+            Ok(crate::pdfimages::render_page(&bytes, page, PAGE_WIDTH))
+        })
+        .await
+        .map_err(anyhow::Error::from)??
+        .ok_or_else(not_found)?;
+        std::fs::create_dir_all(dir.join("pages")).map_err(anyhow::Error::from)?;
+        let tmp = cached.with_extension("tmp");
+        std::fs::write(&tmp, &png).map_err(anyhow::Error::from)?;
+        std::fs::rename(&tmp, &cached).map_err(anyhow::Error::from)?;
+    }
+    let mut resp = file_response(&cached, None)?;
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=604800"));
+    Ok(resp)
 }
 
 async fn start_enhance(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Meta>> {
