@@ -655,7 +655,7 @@ async fn get_media(State(st): State<Shared>, Path((id, path)): Path<(String, Str
 }
 
 /// Cached read-along data; the version in the name lets a better splitter replace old files.
-const READALONG_FILE: &str = "readalong-v1.json";
+const READALONG_FILE: &str = "readalong-v2.json";
 /// Width of rendered page images, in pixels (sharp on high-resolution screens).
 const PAGE_WIDTH: f64 = 1400.0;
 

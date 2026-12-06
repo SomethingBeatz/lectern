@@ -127,11 +127,28 @@ const Speech = (() => {
     return spoken;
   }
 
+  /* Voices skip dashes, so say "minus" where a dash in ordinary text is a minus sign:
+   * "-2.5", "y = -x2", "(3 – x)", "add –" at the end of a line. Hyphens inside words
+   * ("p-value") and ranges of numbers ("pages 4–6") are left alone. */
+  const ONE = String.raw`(?:\d+(?:\.\d+)?|[A-Za-z]\d*\b|[A-Za-z]?[()])`; // a number, a one-letter symbol or a bracket
+  function saySigns(s) {
+    return s
+      // A true minus sign is always "minus".
+      .replace(/\s*−\s*/g, " minus ")
+      // A dash stuck to a number or symbol, after a space, "(", "=" etc.: "-2.5", "= -x2".
+      .replace(/(^|[\s(=,:;/])[-–](?=\.?\d|[A-Za-z]\d*\b)/g, "$1minus ")
+      // A spaced dash between numbers or symbols: "3 – x", "x - y" (but not "4 – 6").
+      .replace(new RegExp(String.raw`(^|[\s(=])(${ONE})\s+([-–])\s+(?=(${ONE}))`, "g"), (all, pre, left, dash, right) =>
+        dash === "–" && /^\d/.test(left) && /^\d/.test(right) ? all : `${pre}${left} minus `)
+      // A dash on its own at the end: "For the other case add –".
+      .replace(/(\S)\s+[-–]\s*(?=$|[.;:])/g, "$1 minus");
+  }
+
   /* Build the text to speak for a DOM node, replacing maths with words. */
   async function nodeToText(node) {
     let out = "";
     const walk = async (n) => {
-      if (n.nodeType === Node.TEXT_NODE) { out += n.nodeValue; return; }
+      if (n.nodeType === Node.TEXT_NODE) { out += saySigns(n.nodeValue); return; }
       if (n.nodeType !== Node.ELEMENT_NODE && n.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return;
       if (n.nodeType === Node.ELEMENT_NODE) {
         if (n.classList.contains("katex")) { out += " " + (await mathElToSpeech(n)) + " "; return; }
@@ -205,7 +222,7 @@ const Speech = (() => {
 
   return {
     supported: "speechSynthesis" in window,
-    initSRE, nodeToText, speak, cancel, voices, prefs, mathmlToSpeech,
+    initSRE, nodeToText, saySigns, speak, cancel, voices, prefs, mathmlToSpeech,
     get generation() { return generation; },
     setStyle(style) { initSRE(style); },
   };
