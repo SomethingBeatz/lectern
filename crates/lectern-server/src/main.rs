@@ -44,6 +44,7 @@ async fn main() -> anyhow::Result<()> {
         data_dir,
         password: var("APP_PASSWORD"),
         local_token: None,
+        updates: None,
     })?;
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

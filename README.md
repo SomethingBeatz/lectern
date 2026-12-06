@@ -36,7 +36,7 @@ The apps aren't code-signed yet, so the first launch shows a warning:
 
 Your library is kept in the app's data folder (on a Mac, `~/Library/Application Support/com.somethingbeatz.lectern`). Connect an AI service from **Settings** in the app.
 
-**Updates:** the app checks for a new version when it opens (and twice a day while it stays open). If there is one, it asks before installing, then restarts. Updates are downloaded from this repository's Releases and are signed, and the app refuses any update that isn't signed with the project's key. On Linux, only the AppImage updates itself; the `.deb` and `.rpm` are updated by installing the new package.
+**Updates:** the app checks for a new version when it opens (and twice a day while it stays open). If there is one, it asks before installing, then restarts. To check straight away, open Settings (the gear) and press **Check for updates**. Updates are downloaded from this repository's Releases and are signed, and the app refuses any update that isn't signed with the project's key. On Linux, only the AppImage updates itself; the `.deb` and `.rpm` are updated by installing the new package.
 
 **Making a release:**
 1. Bump the version in `desktop/tauri.conf.json` and `desktop/Cargo.toml`, e.g. to `0.2.1`.

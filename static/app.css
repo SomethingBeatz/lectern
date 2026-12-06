@@ -342,3 +342,5 @@ select {
   .topbar-tools select, .topbar-tools .seg { display: none; }
   #assistant-toggle span { display: none; }
 }
+
+.app-update { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); font-size: .9rem; color: var(--muted); }
