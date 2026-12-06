@@ -781,6 +781,8 @@ async function openSettings() {
   try {
     const s = await api("/api/settings");
     ai.providers = s.providers; ai.active = s.active;
+    $("#app-update").hidden = !s.app;
+    if (s.app) $("#app-version").textContent = s.app.version;
   } catch (e) { return toast(e.message); }
   const sel = $("#ai-provider");
   sel.innerHTML = "";
@@ -794,6 +796,15 @@ $("#ai-provider").onchange = showProvider;
 $("#ai-model").onchange = onModelChange;
 $("#free-only").onchange = () => { const p = currentProvider(); fillModels(ai.models[p.id] || [], $("#ai-model").value !== "__other" ? $("#ai-model").value : p.model); };
 $("#load-models").onclick = () => loadModels(false);
+$("#check-updates").onclick = async () => {
+  const btn = $("#check-updates");
+  btn.disabled = true; btn.textContent = "Checking…";
+  try {
+    // The app answers in its own window: install the update, or "you have the latest version".
+    await api("/api/update", { method: "POST" });
+  } catch (e) { toast(e.message); }
+  setTimeout(() => { btn.disabled = false; btn.textContent = "Check for updates"; }, 3000);
+};
 $("#api-key").onchange = () => { if ($("#api-key").value.trim()) loadModels(true); };
 $("#settings-btn").onclick = $("#ai-locked-btn").onclick = openSettings;
 $("#settings-save").onclick = async (e) => {

@@ -48,6 +48,16 @@ pub struct Config {
     pub password: Option<String>,
     /// Desktop app: require this random token, handed over once in the URL, then a cookie.
     pub local_token: Option<String>,
+    /// Desktop app: lets the interface ask the app to check for updates.
+    pub updates: Option<Updates>,
+}
+
+/// How the desktop app hooks its updater into the interface.
+pub struct Updates {
+    /// The installed version, shown in Settings.
+    pub version: String,
+    /// Each message asks the app to check for an update now (it answers in a native dialog).
+    pub check: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
 pub struct AppState {
@@ -60,6 +70,7 @@ pub struct AppState {
     data_dir: PathBuf,
     password: Option<String>,
     local_token: Option<String>,
+    updates: Option<Updates>,
 }
 
 type Shared = Arc<AppState>;
@@ -87,6 +98,7 @@ impl AppState {
             data_dir: cfg.data_dir,
             password: cfg.password.filter(|p| !p.is_empty()),
             local_token: cfg.local_token,
+            updates: cfg.updates,
         });
         if state.pandoc.path.is_none() {
             tracing::warn!("pandoc not found: Word and LaTeX import will fail");
@@ -117,6 +129,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/docs/{id}/pages/{page}", get(get_page_image))
         .route("/api/docs/{id}/enhance", post(start_enhance))
         .route("/api/chat", post(chat))
+        .route("/api/update", post(check_for_update))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .layer(middleware::from_fn_with_state(state.clone(), gate))
         .with_state(state)
@@ -462,7 +475,16 @@ async fn get_settings(State(st): State<Shared>) -> Json<serde_json::Value> {
             })
         })
         .collect();
-    Json(json!({"active": ai.active, "providers": providers}))
+    let app = st.updates.as_ref().map(|u| json!({"version": u.version}));
+    Json(json!({"active": ai.active, "providers": providers, "app": app}))
+}
+
+/// Desktop app: check for an update now. The app shows the result in a native dialog.
+async fn check_for_update(State(st): State<Shared>) -> Response {
+    match &st.updates {
+        Some(u) if u.check.send(()).is_ok() => (StatusCode::ACCEPTED, Json(json!({"ok": true}))).into_response(),
+        _ => (StatusCode::NOT_FOUND, Json(json!({"detail": "Updates are only available in the desktop app."}))).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -806,6 +828,7 @@ mod tests {
                 data_dir: dir,
                 password: password.map(str::to_string),
                 local_token: token.map(str::to_string),
+                updates: None,
             })
             .unwrap(),
         )
@@ -830,6 +853,32 @@ mod tests {
         assert_eq!(cookie, "lectern_token=abc123");
         assert_eq!(get(&app, "/api/docs", &[("cookie", &cookie)]).await.status(), StatusCode::OK);
         assert_eq!(get(&app, "/healthz", &[]).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn update_button_reaches_the_desktop_app() {
+        let post = |app: &Router| app.clone().oneshot(Request::post("/api/update").body(Body::empty()).unwrap());
+        // Self-hosted: no updater, and Settings doesn't offer one.
+        let server = app(None, None);
+        assert_eq!(post(&server).await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        let (check, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let dir = std::env::temp_dir().join(format!("lectern-test-{}", uuid::Uuid::new_v4().simple()));
+        let desktop = router(
+            AppState::new(Config {
+                data_dir: dir,
+                password: None,
+                local_token: None,
+                updates: Some(Updates { version: "9.8.7".into(), check }),
+            })
+            .unwrap(),
+        );
+        let settings = get(&desktop, "/api/settings", &[]).await;
+        let body = axum::body::to_bytes(settings.into_body(), usize::MAX).await.unwrap();
+        let settings: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(settings["app"]["version"], "9.8.7");
+        assert_eq!(post(&desktop).await.unwrap().status(), StatusCode::ACCEPTED);
+        assert!(requests.try_recv().is_ok());
     }
 
     #[tokio::test]
