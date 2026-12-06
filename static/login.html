@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#2f5d50">
+  <title>Sign in · Lectern</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232f5d50'/><path d='M8 9h7a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H8zM24 9h-3a3 3 0 0 0-3 3v12a2 2 0 0 1 2-2h4z' fill='%23f5efe0'/></svg>">
+  <link rel="stylesheet" href="/static/app.css">
+  <script>
+    // Same light/dark choice as the app.
+    try { const t = JSON.parse(localStorage.getItem("lectern.theme")); if (t) document.documentElement.dataset.theme = t; } catch { /* none saved */ }
+  </script>
+</head>
+<body class="login-page">
+  <main class="login-card" id="login">
+    <div class="brand login-brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7"/><path d="M8 9h7a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H8zM24 9h-3a3 3 0 0 0-3 3v12a2 2 0 0 1 2-2h4z"/></svg>
+      <span>Lectern</span>
+    </div>
+
+    <form id="signin" hidden>
+      <h1>Sign in</h1>
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <p class="form-error" id="signin-error" role="alert" hidden></p>
+      <button class="btn btn-accent" type="submit">Sign in</button>
+      <p class="help">Forgotten your password? Ask whoever runs this Lectern to set a new one.</p>
+    </form>
+
+    <form id="setup" hidden>
+      <h1>Create the admin account</h1>
+      <p class="help">This Lectern has no accounts yet. The setup code is printed in the server log when Lectern starts (for Docker: <code>docker compose logs lectern</code>). If you set <code>APP_PASSWORD</code>, that works too.</p>
+      <label for="code">Setup code</label>
+      <input id="code" name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
+      <label for="new-username">Your username</label>
+      <input id="new-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <label for="new-password">Password <span class="help">(at least 8 characters)</span></label>
+      <input id="new-password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+      <label for="new-password2">Password again</label>
+      <input id="new-password2" type="password" autocomplete="new-password" minlength="8" required>
+      <p class="form-error" id="setup-error" role="alert" hidden></p>
+      <button class="btn btn-accent" type="submit">Create account</button>
+      <p class="help">Any documents already in Lectern become yours. You can add accounts for other people afterwards.</p>
+    </form>
+  </main>
+
+  <script>
+    const $ = (s) => document.querySelector(s);
+    const post = async (url, body) => {
+      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      if (!res.ok) {
+        let msg = res.statusText;
+        try { msg = (await res.json()).detail || msg; } catch { /* not JSON */ }
+        throw new Error(msg);
+      }
+      return res.json();
+    };
+    const fail = (id, err) => { const el = $(id); el.textContent = err.message; el.hidden = false; };
+    const busy = (form, on) => { const b = form.querySelector("button[type=submit]"); b.disabled = on; };
+
+    fetch("/api/auth/state").then((r) => r.json()).then((s) => {
+      if (s.user) return location.replace("/");
+      const form = s.setup ? $("#setup") : $("#signin");
+      form.hidden = false;
+      form.querySelector("input").focus();
+    }).catch(() => { $("#signin").hidden = false; });
+
+    $("#signin").onsubmit = async (e) => {
+      e.preventDefault();
+      $("#signin-error").hidden = true; busy(e.target, true);
+      try {
+        await post("/api/auth/login", { username: $("#username").value, password: $("#password").value });
+        location.replace("/");
+      } catch (err) { fail("#signin-error", err); $("#password").select(); } finally { busy(e.target, false); }
+    };
+
+    $("#setup").onsubmit = async (e) => {
+      e.preventDefault();
+      $("#setup-error").hidden = true;
+      if ($("#new-password").value !== $("#new-password2").value) return fail("#setup-error", new Error("The two passwords don't match."));
+      busy(e.target, true);
+      try {
+        await post("/api/auth/setup", { code: $("#code").value, username: $("#new-username").value, password: $("#new-password").value });
+        location.replace("/");
+      } catch (err) { fail("#setup-error", err); } finally { busy(e.target, false); }
+    };
+  </script>
+</body>
+</html>
