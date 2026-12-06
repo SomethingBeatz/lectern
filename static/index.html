@@ -126,9 +126,16 @@
     <aside class="assistant" id="assistant" aria-label="Study assistant">
       <div class="assistant-head">
         <h2>Study assistant</h2>
-        <button id="new-chat" class="btn btn-ghost btn-sm" title="Start a new conversation">New chat</button>
+        <div class="head-actions">
+          <button id="chat-history" class="btn btn-ghost btn-sm" title="Previous conversations" aria-expanded="false">History</button>
+          <button id="new-chat" class="btn btn-ghost btn-sm" title="Start a new conversation">New chat</button>
+        </div>
       </div>
       <div class="context-chip" id="context-chip"></div>
+      <div class="history" id="history" hidden>
+        <p class="history-title">Previous conversations</p>
+        <ul class="history-list" id="history-list"></ul>
+      </div>
       <div class="chat" id="chat">
         <div class="chat-intro" id="chat-intro">
           <p>Ask anything about your documents. Try:</p>
