@@ -2570,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "lectern-desktop"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "lectern-core",
  "open",
