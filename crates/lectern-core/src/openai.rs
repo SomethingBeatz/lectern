@@ -46,9 +46,21 @@ impl Default for OpenAi {
 /// Model ids that are clearly not chat models (OpenAI lists everything).
 fn is_chat_model(id: &str) -> bool {
     let id = id.to_lowercase();
-    !["embedding", "tts", "whisper", "dall-e", "moderation", "transcribe", "realtime", "audio", "image-", "search", "davinci", "babbage", "aqa", "imagen", "veo", "-live"]
+    !["embedding", "tts", "whisper", "dall-e", "moderation", "transcribe", "realtime", "audio", "image", "search", "davinci", "babbage", "aqa", "imagen", "veo", "-live"]
         .iter()
         .any(|bad| id.contains(bad))
+}
+
+/// A 429 can mean "slow down", "that's all for today" or "your plan can't use this model".
+fn rate_limit_error(msg: &str) -> ApiError {
+    let lower = msg.to_lowercase();
+    if lower.contains("limit: 0,") || lower.contains("limit: 0\n") || lower.trim_end().ends_with("limit: 0") {
+        ApiError::Other("Your plan doesn't include this model (its free limit is 0), so waiting won't help. Choose another model in Settings.".into())
+    } else if lower.contains("per day") || lower.contains("perday") {
+        ApiError::Other("You've used today's free requests for this model. Try again tomorrow, or choose another model in Settings.".into())
+    } else {
+        ApiError::RateLimited
+    }
 }
 
 /// Is a price field zero? OpenRouter sends strings like "0" or "0.0000".
@@ -102,7 +114,7 @@ impl OpenAi {
         let lower = msg.to_lowercase();
         match status {
             401 | 403 => ApiError::Auth,
-            429 => ApiError::RateLimited,
+            429 => rate_limit_error(&text),
             404 => ApiError::Other(format!("model or address not found ({msg})")),
             _ if lower.contains("image") && (lower.contains("support") || lower.contains("modal")) => ApiError::NoVision,
             _ => ApiError::Other(if msg.is_empty() { format!("HTTP {status}") } else { msg }),
@@ -163,7 +175,7 @@ impl OpenAi {
                 let data: Value = serde_json::from_str(&ev.data).ok()?;
                 if let Some(err) = data.get("error") {
                     let msg = err["message"].as_str().unwrap_or("stream error").to_string();
-                    return Some(Err(if err["code"] == 429 { ApiError::RateLimited } else { ApiError::Other(msg) }));
+                    return Some(Err(if err["code"] == 429 { rate_limit_error(&err.to_string()) } else { ApiError::Other(msg) }));
                 }
                 let choice = &data["choices"][0];
                 match choice["finish_reason"].as_str() {
@@ -253,6 +265,17 @@ mod tests {
         assert!(!is_chat_model("text-embedding-3-large"));
         assert!(!is_chat_model("whisper-1"));
         assert!(!is_chat_model("tts-1-hd"));
+        assert!(!is_chat_model("gemini-9-flash-image"));
+        assert!(!is_chat_model("gemini-9-flash-lite-image"));
+    }
+
+    #[test]
+    fn explains_why_a_request_was_rate_limited() {
+        let no_access = "Quota exceeded for metric: x_free_tier_requests, limit: 0, model: m, description: per minute";
+        assert!(matches!(rate_limit_error(no_access), ApiError::Other(m) if m.contains("doesn't include this model")));
+        let daily = "Quota exceeded for metric: x_free_tier_requests, limit: 20, model: m, description: Generate content requests per day limit exceeded";
+        assert!(matches!(rate_limit_error(daily), ApiError::Other(m) if m.contains("today")));
+        assert!(matches!(rate_limit_error("Too many requests, limit: 10"), ApiError::RateLimited));
     }
 
     #[test]
