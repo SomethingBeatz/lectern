@@ -702,7 +702,8 @@ function addMessageTools(el, md) {
   tools.className = "msg-tools";
   tools.innerHTML = `
     <button data-act="read"><svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 5V4L8 9z"/><path d="M16 9a4 4 0 0 1 0 6"/></svg><span>Read aloud</span></button>
-    <button data-act="copy"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg><span>Copy</span></button>`;
+    <button data-act="copy"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg><span>Copy</span></button>
+    <button data-act="download" aria-haspopup="menu"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span>Download</span></button>`;
   tools.querySelector('[data-act="read"]').onclick = (e) => {
     const btn = e.currentTarget;
     if (btn.dataset.on) { Reader.stop(); return; }
@@ -714,8 +715,141 @@ function addMessageTools(el, md) {
   tools.querySelector('[data-act="copy"]').onclick = async () => {
     try { await navigator.clipboard.writeText(md); toast("Copied (Markdown with LaTeX)"); } catch { toast("Couldn't copy"); }
   };
+  tools.querySelector('[data-act="download"]').onclick = (e) => {
+    const title = exportTitle(md);
+    const items = [];
+    const cards = flashcards(md);
+    if (cards.length) items.push([`Flashcards for Anki or Quizlet (${cards.length}, .csv)`, () => download(title, "csv", cardsCsv(cards))]);
+    items.push(["Word document (.docx)", () => download(title, "docx", md)]);
+    const answers = md.search(ANSWERS_HEADING);
+    if (answers > 0) items.push(["Word, questions only (no answers)", () => download(`${title} (questions)`, "docx", md.slice(0, answers).trim())]);
+    items.push(["Markdown (.md)", () => download(title, "md", md)]);
+    openMenu(e.currentTarget, items);
+  };
   el.appendChild(tools);
 }
+
+/* ---- downloads: answers and conversations as Word, Markdown or flashcards ---- */
+const ANSWERS_HEADING = /^#{1,6}[ \t]*[*_]*(mark scheme|answers|answer key|solutions|worked solutions)\b/im;
+
+/** A file name for an answer: its first heading, or the question it answers. */
+function exportTitle(md) {
+  const heading = md.match(/^#{1,3}\s+(.+)$/m)?.[1];
+  const i = state.chat.findIndex((m) => m.role === "assistant" && m.content === md);
+  const asked = state.chat.slice(0, i < 0 ? undefined : i).reverse().find((m) => m.role === "user");
+  return (heading || asked?.display || asked?.content || "Study assistant").replace(/[*_`$#]/g, "").replace(/\s+/g, " ").trim().slice(0, 80);
+}
+
+/** Flashcards in an answer: rows of any two-column table (Front | Back, Question | Answer, ...). */
+function flashcards(md) {
+  const cards = [];
+  marked.walkTokens(marked.lexer(md), (t) => {
+    if (t.type !== "table" || t.header.length !== 2) return;
+    for (const row of t.rows) {
+      const [front, back] = row.map((c) => cardText(c.text));
+      if (front && back) cards.push([front, back]);
+    }
+  });
+  return cards;
+}
+
+/** Card text: maths as \( \) and \[ \] (what Anki shows as equations), no Markdown marks. */
+function cardText(s) {
+  return s
+    .replace(/\$\$([\s\S]+?)\$\$/g, (_, m) => `\\[${m.trim()}\\]`)
+    .replace(/(?<![\\$\w])\$(?![\s$])((?:\\.|[^$\n\\])+?)(?<!\s)\$(?!\w)/g, (_, m) => `\\(${m}\\)`)
+    .replace(/\*\*(.+?)\*\*|__(.+?)__/g, "$1$2")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/<br\s*\/?>/gi, "<br>")
+    .trim();
+}
+
+const cardsCsv = (cards) => cards.map((row) => row.map((v) => `"${v.replace(/"/g, '""')}"`).join(",")).join("\n") + "\n";
+
+/** The whole conversation as one Markdown document. */
+function chatMarkdown() {
+  const first = state.chat.find((m) => m.role === "user");
+  const title = (first?.display || first?.content || "Conversation").replace(/\s+/g, " ").trim().slice(0, 80);
+  const when = new Date().toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" });
+  const docs = state.chatDocs?.length ? ` · ${state.chatDocs.join(", ")}` : "";
+  const parts = [`# ${title}`, `*Lectern study assistant · ${when}${docs}*`];
+  for (const m of state.chat) {
+    if (m.role === "user") {
+      parts.push("## You");
+      if (m.quote) parts.push(m.quote.split("\n").map((l) => "> " + l).join("\n"));
+      parts.push(m.display ?? m.content);
+    } else if (m.role === "assistant") {
+      parts.push("## Study assistant", demoteHeadings(m.content));
+    }
+  }
+  return { title, md: parts.join("\n\n") + "\n" };
+}
+
+/** Push an answer's headings two levels down so they sit under "Study assistant". */
+function demoteHeadings(md) {
+  let fence = false;
+  return md.split("\n").map((line) => {
+    if (/^\s*(```|~~~)/.test(line)) fence = !fence;
+    return !fence && /^#{1,6}\s/.test(line) ? "##" + line : line;
+  }).join("\n").replace(/^#{7,}/gm, "######");
+}
+
+async function download(title, format, content) {
+  toast(format === "docx" ? "Making the Word document…" : "Preparing the download…", 2500);
+  try {
+    const { url } = await api("/api/export", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, format, content }),
+    });
+    const a = document.createElement("a");
+    a.href = url;
+    document.body.appendChild(a); a.click(); a.remove();
+    if (state.desktop) toast("Saved to your Downloads folder");
+  } catch (e) { toast("Couldn't make the download: " + e.message, 6000); }
+}
+
+/** A small menu under a button: items are [label, action]. */
+function openMenu(button, items) {
+  document.querySelector(".menu")?.remove();
+  const menu = document.createElement("div");
+  menu.className = "menu"; menu.setAttribute("role", "menu");
+  for (const [label, act] of items) {
+    const b = document.createElement("button");
+    b.type = "button"; b.setAttribute("role", "menuitem"); b.textContent = label;
+    b.onclick = () => { close(); act(); };
+    menu.appendChild(b);
+  }
+  document.body.appendChild(menu);
+  const r = button.getBoundingClientRect();
+  const w = menu.offsetWidth, h = menu.offsetHeight;
+  menu.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + "px";
+  menu.style.top = (r.bottom + h + 8 > innerHeight ? r.top - h - 4 : r.bottom + 4) + "px";
+  menu.querySelector("button").focus();
+  const away = (e) => { if (!menu.contains(e.target)) close(); };
+  const keys = (e) => {
+    if (e.key === "Escape") { close(); button.focus(); }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const all = [...menu.children], i = all.indexOf(document.activeElement);
+      all[(i + (e.key === "ArrowDown" ? 1 : all.length - 1)) % all.length].focus();
+    }
+  };
+  function close() { menu.remove(); document.removeEventListener("pointerdown", away, true); document.removeEventListener("keydown", keys, true); }
+  document.addEventListener("pointerdown", away, true);
+  document.addEventListener("keydown", keys, true);
+}
+
+$("#export-chat").onclick = (e) => {
+  if (!state.chat.some((m) => m.role === "assistant")) return toast("Ask the assistant something first.");
+  const { title, md } = chatMarkdown();
+  const cards = state.chat.filter((m) => m.role === "assistant").flatMap((m) => flashcards(m.content));
+  const items = [
+    ["Word document (.docx)", () => download(title, "docx", md)],
+    ["Markdown (.md)", () => download(title, "md", md)],
+  ];
+  if (cards.length) items.unshift([`All flashcards for Anki or Quizlet (${cards.length}, .csv)`, () => download(`${title} (flashcards)`, "csv", cardsCsv(cards))]);
+  openMenu(e.currentTarget, items);
+};
 
 async function sendMessage(text) {
   text = text.trim();
@@ -1081,6 +1215,7 @@ $("#settings-save").onclick = async (e) => {
   applyPrefs();
   try {
     const s = await api("/api/status");
+    state.desktop = !!s.desktop;
     setAI(s);
     await refreshDocs();
     const wanted = new URLSearchParams(location.search).get("doc") || store.get("lastDoc", null);
