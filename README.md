@@ -5,6 +5,10 @@ A study reader for **PDFs, Word documents and LaTeX** that renders maths properl
 - **Import many files at once.** Drag and drop PDFs, `.docx`, `.tex`, Markdown or text files into a library.
 - **Real maths everywhere.** Word equation-editor maths, typed LaTeX (`$x^2$`, `$$…$$`, `\(…\)`), and `.tex` files all render with KaTeX. Maths in PDFs saved from Word is rebuilt as LaTeX offline. AI can transcribe any PDF, including scans.
 - **Read aloud.** Click any paragraph to start reading from there. Equations are spoken naturally ("x equals the fraction with numerator negative b plus or minus the square root of…") using Speech Rule Engine, with a *Precise* mode for exact structure. You can change the speed and voice, and highlight any text to hear just that part.
+- **Voices.** Choose from three kinds:
+  - **Natural voices (offline, free):** British and American voices (Kokoro) that run on your computer. The first use downloads the voice once (about 90 MB). After that they work without internet.
+  - **Gemini voices:** 30 voices made by Google Gemini, available once a Gemini key is set up in Settings. Google's free tier allows only a few speech requests a day, so Lectern sends long passages at a time and saves the audio, which makes replays free.
+  - **This computer's own voices.**
 - **Read along with the original PDF.** PDFs open on their original pages, pictures and layout included. The sentence being read is highlighted on the page, and you can click any sentence to start from there. Speech uses the rebuilt text, so equations are read properly. Repeated headers and footers are skipped.
 - **Study assistant.** Ask questions about one document or tick several to use them together. Quick actions: summarise, explain the equations, quiz me, flashcards, explain simply. Select a passage and press **Explain**. Answers render with LaTeX and can be read aloud too.
 - **Easy on the eyes.** Light and dark themes, adjustable text size, and a choice of serif, sans or Atkinson Hyperlegible fonts.
@@ -144,13 +148,16 @@ crates/lectern-core/     the backend (library), served over HTTP by both apps
   src/pdfmath.rs         offline: rebuilds equations from a PDF's text layer as LaTeX, and
                          splits pages into sentences with their positions (read along)
   src/pdfimages.rs       renders PDF pages and cuts out their pictures (hayro)
+  src/tts.rs             Gemini voices: text → speech, saved to the data folder so replays are free
   src/storage.rs         the document library on disk
 crates/lectern-server/   self-hosted server binary (used by the Docker image)
 desktop/                 Tauri desktop app: starts the backend on 127.0.0.1 with a random
                          token and opens it in a native window; bundles pandoc
 static/                  the interface, embedded into both binaries
   index.html, app.css, app.js   the interface
-  speech.js                     read-aloud: KaTeX MathML → Speech Rule Engine → Web Speech API
+  speech.js                     read-aloud: KaTeX MathML → Speech Rule Engine → computer voices,
+                                natural voices (kokoro-worker.js) or Gemini voices (/api/tts)
+  kokoro-worker.js              offline natural voices, run in a background worker
   vendor/                       KaTeX, Speech Rule Engine, marked, DOMPurify (served locally)
 ```
 

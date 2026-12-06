@@ -52,7 +52,7 @@ fn is_chat_model(id: &str) -> bool {
 }
 
 /// A 429 can mean "slow down", "that's all for today" or "your plan can't use this model".
-fn rate_limit_error(msg: &str) -> ApiError {
+pub(crate) fn rate_limit_error(msg: &str) -> ApiError {
     let lower = msg.to_lowercase();
     if lower.contains("limit: 0,") || lower.contains("limit: 0\n") || lower.trim_end().ends_with("limit: 0") {
         ApiError::Other("Your plan doesn't include this model (its free limit is 0), so waiting won't help. Choose another model in Settings.".into())
