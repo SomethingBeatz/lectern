@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use anyhow::Context;
-use lectern_core::{AppState, Config};
+use lectern_core::{Config, Hub};
 
 /// `lectern-server healthcheck`: exit 0 if the server on PORT answers /healthz (for Docker).
 fn healthcheck() -> ! {
@@ -40,8 +40,11 @@ async fn main() -> anyhow::Result<()> {
     let port: u16 = var("PORT").map(|p| p.parse()).transpose().context("PORT must be a number")?.unwrap_or(8000);
     let data_dir = var("DATA_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("data"));
 
-    let state = AppState::new(Config {
+    // The browser version always uses accounts. APP_PASSWORD, if set, also works as the
+    // setup code for the first (admin) account.
+    let state = Hub::new(Config {
         data_dir,
+        accounts: true,
         password: var("APP_PASSWORD"),
         local_token: None,
         updates: None,

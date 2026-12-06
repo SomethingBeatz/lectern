@@ -10,7 +10,7 @@ A study reader for **PDFs, Word documents and LaTeX** that renders maths properl
   - **Gemini voices:** 30 voices made by Google Gemini, available once a Gemini key is set up in Settings. Google's free tier allows only a few speech requests a day, so Lectern sends long passages at a time and saves the audio, which makes replays free.
   - **This computer's own voices.**
 - **Read along with the original PDF.** PDFs open on their original pages, pictures and layout included. The sentence being read is highlighted on the page, and you can click any sentence to start from there. Speech uses the rebuilt text, so equations are read properly. Repeated headers and footers are skipped.
-- **Study assistant.** Ask questions about one document or tick several to use them together. Quick actions: summarise, explain the equations, quiz me, flashcards, explain simply. Select a passage and press **Explain**. Answers render with LaTeX and can be read aloud too.
+- **Study assistant.** Ask questions about one document or tick several to use them together. Quick actions: summarise, explain the equations, quiz me, flashcards, explain simply. Select a passage and press **Explain**. Answers render with LaTeX and can be read aloud too. Conversations are saved: **History** lists previous ones to reopen and continue, newest first.
 - **Easy on the eyes.** Light and dark themes, adjustable text size, and a choice of serif, sans or Atkinson Hyperlegible fonts.
 
 Reading and read-aloud work without an API key. The assistant and PDF maths conversion need an API key from one of the supported services. Google Gemini has a free tier, and OpenRouter has free models. In Settings, models are grouped into Free, Paid and Price not listed, and you can show only the free ones. Claude gives the best results on maths-heavy PDFs.
@@ -66,21 +66,23 @@ On your server:
 
 ```bash
 mkdir lectern && cd lectern
-# Copy docker-compose.yml from the repo here (the repo is private, so download it from GitHub while signed in).
-cat > .env <<'EOF'
-LECTERN_IMAGE=ghcr.io/somethingbeatz/lectern:latest
-ANTHROPIC_API_KEY=sk-ant-...   # or GEMINI_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY
-APP_PASSWORD=choose-a-password
-EOF
-
-# The repository is private, so its image is private too: log in once with a GitHub
-# personal access token (classic) that has the read:packages scope.
-echo "<token>" | docker login ghcr.io -u <github-username> --password-stdin
-
+curl -O https://raw.githubusercontent.com/SomethingBeatz/lectern/main/docker-compose.yml
 docker compose up -d
+docker compose logs lectern | grep "setup code"
 ```
 
-Open `http://<server>:8000`. Your library is stored in the `lectern-data` Docker volume.
+Open `http://<server>:8000` and create the admin account with the **setup code** from the log. Everything is stored in the `lectern-data` Docker volume.
+
+### Accounts
+
+The browser version always asks people to sign in. Each account has its own documents, conversations, AI keys and saved speech; nobody can see anyone else's.
+
+- **First visit:** create the admin account with the setup code printed in the server log when Lectern starts (or with `APP_PASSWORD`, if you set one). Documents saved before accounts existed become the admin's.
+- **Adding people:** the admin opens **Account** (the person icon), then **Add a person** with a username and a starting password. They can change it from the same menu. Admins can also set a new password for someone, or remove an account with all its files.
+- **Security:** passwords are stored as Argon2 hashes. Sessions last 30 days, in an HttpOnly cookie. After 5 wrong passwords an account is locked for 15 minutes. Changing a password signs out the account's other devices.
+- **Behind HTTPS** (recommended when reachable from the internet), make sure the proxy sends `X-Forwarded-Proto: https` (Caddy does by default), so the session cookie is only ever sent over HTTPS.
+
+The desktop app has no accounts. It's private to the computer it runs on.
 
 **Update:** `docker compose pull && docker compose up -d`
 
@@ -92,10 +94,10 @@ All settings are environment variables, usually set in `.env`:
 
 | Variable | Purpose |
 |---|---|
-| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` | API keys for each service. Keys can also be added from **Settings** in the app, which saves them in the data volume. |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` | API keys for each service, **shared by every account** (the keys themselves are never shown to anyone). Leave them out to have each person add their own key in **Settings**, which saves it in their account only. |
 | `LECTERN_CUSTOM_API_KEY`, `LECTERN_CUSTOM_BASE_URL` | Any OpenAI-compatible service, e.g. `https://api.groq.com/openai/v1`. |
 | `LECTERN_PROVIDER`, `LECTERN_MODEL` | Which service to use (`anthropic`, `openai`, `gemini`, `openrouter`, `custom`) and which model. Claude has a default model; the others need a model, either here or chosen in Settings. |
-| `APP_PASSWORD` | If set, the browser asks for this password (any username). **Set this whenever the app is reachable from the internet.** Anyone who can open the app can use your API key. |
+| `APP_PASSWORD` | Optional. Also accepted as the setup code for the first (admin) account. (It used to be a shared password; accounts replace that.) |
 | `LECTERN_PORT` | Host port (default `8000`). |
 | `LECTERN_IMAGE` | Image to run (default `ghcr.io/somethingbeatz/lectern:latest`). |
 | `DATA_DIR` | Where documents are stored inside the container (default `/data`). |
@@ -140,7 +142,8 @@ Put an API key (e.g. `GEMINI_API_KEY=...`) in a `.env` file, or connect a servic
 
 ```
 crates/lectern-core/     the backend (library), served over HTTP by both apps
-  src/lib.rs             routes, background conversion jobs, password / desktop-token gate
+  src/lib.rs             routes, background conversion jobs, the sign-in / desktop-token gate
+  src/accounts.rs        browser-version accounts: Argon2 passwords, sessions, lock-out
   src/convert.rs         pandoc (docx/tex/md → HTML + Markdown), PDF text extraction and splitting
   src/claude.rs          Claude API: PDF → Markdown/LaTeX transcription, study-assistant chat
   src/openai.rs          the same for OpenAI-format services (OpenAI, Gemini, OpenRouter, custom)
@@ -150,6 +153,7 @@ crates/lectern-core/     the backend (library), served over HTTP by both apps
   src/pdfimages.rs       renders PDF pages and cuts out their pictures (hayro)
   src/tts.rs             Gemini voices: text → speech, saved to the data folder so replays are free
   src/storage.rs         the document library on disk
+  src/chats.rs           saved study-assistant conversations (one JSON file each)
 crates/lectern-server/   self-hosted server binary (used by the Docker image)
 desktop/                 Tauri desktop app: starts the backend on 127.0.0.1 with a random
                          token and opens it in a native window; bundles pandoc

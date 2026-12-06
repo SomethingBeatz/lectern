@@ -9,21 +9,24 @@ pub mod pdfmath;
 pub mod settings;
 mod tts;
 pub mod storage;
+mod chats;
+pub mod accounts;
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Multipart, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::Engine;
 use futures::StreamExt;
 use rust_embed::RustEmbed;
 use serde::Deserialize;
@@ -45,7 +48,9 @@ struct Assets;
 
 pub struct Config {
     pub data_dir: PathBuf,
-    /// Require this password (HTTP Basic, any username).
+    /// Browser version: require signing in, with separate accounts.
+    pub accounts: bool,
+    /// APP_PASSWORD: may be used as the setup code for the first (admin) account.
     pub password: Option<String>,
     /// Desktop app: require this random token, handed over once in the URL, then a cookie.
     pub local_token: Option<String>,
@@ -54,6 +59,7 @@ pub struct Config {
 }
 
 /// How the desktop app hooks its updater into the interface.
+#[derive(Clone)]
 pub struct Updates {
     /// The installed version, shown in Settings.
     pub version: String,
@@ -61,21 +67,37 @@ pub struct Updates {
     pub check: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
+/// One library: its documents, conversations and AI settings. The desktop app has one;
+/// the browser version has one per account.
 pub struct AppState {
     lib: Library,
-    pandoc: Pandoc,
+    chats: chats::Chats,
+    pandoc: Arc<Pandoc>,
     claude: Claude,
     openai: OpenAi,
     tts: tts::Tts,
     /// AI service settings (keys from Settings, or environment variables when self-hosting).
     ai: RwLock<AiSettings>,
     data_dir: PathBuf,
-    password: Option<String>,
-    local_token: Option<String>,
     updates: Option<Updates>,
 }
 
 type Shared = Arc<AppState>;
+
+/// Everything the server shares: the gate, the accounts, and each account's library.
+pub struct Hub {
+    data_dir: PathBuf,
+    local_token: Option<String>,
+    pandoc: Arc<Pandoc>,
+    /// Browser version: accounts. `None` in the desktop app.
+    accounts: Option<accounts::Accounts>,
+    /// The desktop app's (or an open test server's) one library.
+    single: Option<Shared>,
+    /// Browser version: each account's library, by account id.
+    spaces: std::sync::Mutex<HashMap<String, Shared>>,
+}
+
+pub type App = Arc<Hub>;
 
 pub fn kind_for(ext: &str) -> Option<&'static str> {
     match ext {
@@ -89,23 +111,21 @@ pub fn kind_for(ext: &str) -> Option<&'static str> {
 }
 
 impl AppState {
-    pub fn new(cfg: Config) -> Result<Shared> {
-        std::fs::create_dir_all(&cfg.data_dir)?;
+    /// Open a library in `dir`, and pick up conversions that were interrupted.
+    fn open(dir: PathBuf, pandoc: Arc<Pandoc>, updates: Option<Updates>) -> Result<Shared> {
+        std::fs::create_dir_all(&dir)?;
         let state = Arc::new(AppState {
-            lib: Library::open(cfg.data_dir.join("library"))?,
-            pandoc: Pandoc::new(&cfg.data_dir)?,
+            lib: Library::open(dir.join("library"))?,
+            chats: chats::Chats::open(dir.join("chats"))?,
+            pandoc,
             claude: Claude::new(),
             openai: OpenAi::new(),
             tts: tts::Tts::new(),
-            ai: RwLock::new(AiSettings::load(&cfg.data_dir)),
-            data_dir: cfg.data_dir,
-            password: cfg.password.filter(|p| !p.is_empty()),
-            local_token: cfg.local_token,
-            updates: cfg.updates,
+            ai: RwLock::new(AiSettings::load(&dir)),
+            data_dir: dir,
+            updates,
         });
-        if state.pandoc.path.is_none() {
-            tracing::warn!("pandoc not found: Word and LaTeX import will fail");
-        }
+        resume_interrupted(&state);
         Ok(state)
     }
 
@@ -115,8 +135,70 @@ impl AppState {
     }
 }
 
-pub fn router(state: Shared) -> Router {
-    resume_interrupted(&state);
+/// What the data folder holds for one library (moved into the first account's folder).
+const LIBRARY_ITEMS: &[&str] = &["library", "chats", "settings.json", "speech"];
+
+impl Hub {
+    pub fn new(cfg: Config) -> Result<App> {
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let pandoc = Arc::new(Pandoc::new(&cfg.data_dir)?);
+        if pandoc.path.is_none() {
+            tracing::warn!("pandoc not found: Word and LaTeX import will fail");
+        }
+        let use_accounts = cfg.accounts && cfg.local_token.is_none();
+        let accounts = if use_accounts {
+            Some(accounts::Accounts::open(&cfg.data_dir, cfg.password.clone())?)
+        } else {
+            None
+        };
+        let single = if use_accounts { None } else { Some(AppState::open(cfg.data_dir.clone(), pandoc.clone(), cfg.updates.clone())?) };
+        let hub = Arc::new(Hub {
+            data_dir: cfg.data_dir,
+            local_token: cfg.local_token,
+            pandoc,
+            accounts,
+            single,
+            spaces: std::sync::Mutex::new(HashMap::new()),
+        });
+        // Open every account's library now, so interrupted conversions carry on.
+        if let Some(acc) = &hub.accounts {
+            for id in acc.user_ids_now() {
+                hub.space(&id)?;
+            }
+        }
+        Ok(hub)
+    }
+
+    fn user_dir(&self, user: &str) -> PathBuf {
+        self.data_dir.join("users").join(user)
+    }
+
+    /// An account's library (opened on first use).
+    fn space(&self, user: &str) -> Result<Shared> {
+        let mut spaces = self.spaces.lock().unwrap();
+        if let Some(s) = spaces.get(user) {
+            return Ok(s.clone());
+        }
+        let s = AppState::open(self.user_dir(user), self.pandoc.clone(), None)?;
+        spaces.insert(user.to_string(), s.clone());
+        Ok(s)
+    }
+
+    /// The first account takes over documents saved before accounts existed.
+    fn adopt_existing_library(&self, user: &str) -> Result<()> {
+        let to = self.user_dir(user);
+        std::fs::create_dir_all(&to)?;
+        for item in LIBRARY_ITEMS {
+            let from = self.data_dir.join(item);
+            if from.exists() && !to.join(item).exists() {
+                std::fs::rename(&from, to.join(item))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn router(app: App) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/static/{*path}", get(static_file))
@@ -134,14 +216,24 @@ pub fn router(state: Shared) -> Router {
         .route("/api/chat", post(chat))
         .route("/api/update", post(check_for_update))
         .route("/api/tts", post(speak))
+        .route("/api/chats", get(list_chats))
+        .route("/api/chats/{id}", get(get_chat).put(save_chat).delete(delete_chat))
+        .route("/api/auth/state", get(auth_state))
+        .route("/api/auth/setup", post(auth_setup))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/auth/password", post(change_password))
+        .route("/api/users", get(list_users).post(add_user))
+        .route("/api/users/{id}", axum::routing::delete(remove_user))
+        .route("/api/users/{id}/password", post(reset_password))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
-        .layer(middleware::from_fn_with_state(state.clone(), gate))
+        .layer(middleware::from_fn_with_state(app.clone(), gate))
         .layer(middleware::map_response(isolate))
-        .with_state(state)
+        .with_state(app)
 }
 
-pub async fn serve(listener: tokio::net::TcpListener, state: Shared) -> Result<()> {
-    axum::serve(listener, router(state)).await?;
+pub async fn serve(listener: tokio::net::TcpListener, app: App) -> Result<()> {
+    axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
@@ -187,18 +279,38 @@ async fn isolate(mut res: Response) -> Response {
     res
 }
 
-async fn gate(State(st): State<Shared>, req: Request, next: Next) -> Response {
-    if req.uri().path() == "/healthz" {
+const SESSION_COOKIE: &str = "lectern_session";
+
+/// The client's address, for limiting password guesses.
+#[derive(Clone)]
+struct ClientAddr(String);
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('=').map(str::to_string))
+}
+
+/// What the sign-in page needs before anyone has signed in.
+fn is_public(path: &str) -> bool {
+    path.starts_with("/static/") || matches!(path, "/api/auth/state" | "/api/auth/setup" | "/api/auth/login" | "/api/auth/logout")
+}
+
+/// Decides who's asking and which library they get:
+/// - desktop app: the random token handed to its window, then a cookie;
+/// - browser version: a signed-in account (the sign-in page otherwise).
+async fn gate(State(app): State<App>, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    if path == "/healthz" {
         return next.run(req).await;
     }
-    if let Some(token) = &st.local_token {
-        let cookie_ok = req
-            .headers()
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(';'))
-            .any(|c| c.trim().strip_prefix("lectern_token=").is_some_and(|v| ct_eq(v.as_bytes(), token.as_bytes())));
+    let addr = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_else(|| "local".into());
+    req.extensions_mut().insert(ClientAddr(addr));
+    if let Some(token) = &app.local_token {
+        let cookie_ok = cookie_value(req.headers(), "lectern_token").is_some_and(|v| ct_eq(v.as_bytes(), token.as_bytes()));
         if !cookie_ok {
             // First load from the desktop app: ?token=... sets the cookie, then redirect.
             let query_ok = req
@@ -222,24 +334,175 @@ async fn gate(State(st): State<Shared>, req: Request, next: Next) -> Response {
             return resp;
         }
     }
-    if let Some(password) = &st.password {
-        let given = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Basic ").or_else(|| v.strip_prefix("basic ")))
-            .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.trim()).ok())
-            .and_then(|b| String::from_utf8(b).ok())
-            .map(|s| s.split_once(':').map(|(_, p)| p.to_string()).unwrap_or_default());
-        if !given.is_some_and(|g| ct_eq(g.as_bytes(), password.as_bytes())) {
-            return Response::builder()
-                .status(StatusCode::UNAUTHORIZED)
-                .header(header::WWW_AUTHENTICATE, r#"Basic realm="Lectern""#)
-                .body(Body::from("Password required"))
-                .unwrap();
+    if let Some(acc) = &app.accounts {
+        let user = match cookie_value(req.headers(), SESSION_COOKIE) {
+            Some(t) => acc.session(&t).await,
+            None => None,
+        };
+        match user {
+            Some(user) => match app.space(&user.id) {
+                Ok(space) => {
+                    req.extensions_mut().insert(space);
+                    req.extensions_mut().insert(user);
+                }
+                Err(e) => return AppError::from(e).into_response(),
+            },
+            None if path == "/" => return asset("login.html"),
+            None if !is_public(&path) => return AppError(StatusCode::UNAUTHORIZED, "Please sign in.".into()).into_response(),
+            None => {}
         }
+        return next.run(req).await;
+    }
+    if let Some(single) = &app.single {
+        req.extensions_mut().insert(single.clone());
     }
     next.run(req).await
+}
+
+// ------------------------------------------------------------------ accounts
+
+fn auth_err(e: accounts::AuthError) -> AppError {
+    let code = match e {
+        accounts::AuthError::Locked => StatusCode::TOO_MANY_REQUESTS,
+        accounts::AuthError::Wrong => StatusCode::UNAUTHORIZED,
+        accounts::AuthError::Invalid(_) => StatusCode::BAD_REQUEST,
+    };
+    AppError(code, e.to_string())
+}
+
+fn session_cookie(token: &str, headers: &HeaderMap, max_age: u64) -> HeaderValue {
+    // Behind an HTTPS proxy, only send the cookie over HTTPS.
+    let https = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("https"));
+    let secure = if https { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")).unwrap()
+}
+
+fn signed_in(user: &accounts::User, token: &str, headers: &HeaderMap) -> Response {
+    let mut res = Json(json!({"user": user})).into_response();
+    res.headers_mut().insert(header::SET_COOKIE, session_cookie(token, headers, accounts::SESSION_SECS));
+    res
+}
+
+fn accounts_of(app: &App) -> ApiResult<&accounts::Accounts> {
+    app.accounts.as_ref().ok_or_else(|| bad("This Lectern doesn't use accounts."))
+}
+
+/// Signed in as an admin?
+fn admin_of(app: &App, user: Option<Extension<accounts::User>>) -> ApiResult<(&accounts::Accounts, accounts::User)> {
+    let acc = accounts_of(app)?;
+    match user {
+        Some(Extension(u)) if u.admin => Ok((acc, u)),
+        _ => Err(AppError(StatusCode::FORBIDDEN, "Only an admin can manage accounts.".into())),
+    }
+}
+
+/// How this Lectern signs people in, and who's signed in.
+async fn auth_state(State(app): State<App>, user: Option<Extension<accounts::User>>) -> Json<serde_json::Value> {
+    let setup = match &app.accounts {
+        Some(acc) => acc.needs_setup().await,
+        None => false,
+    };
+    let mode = if app.accounts.is_some() { "accounts" } else { "single" };
+    Json(json!({"mode": mode, "setup": setup, "user": user.map(|Extension(u)| u)}))
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    username: String,
+    password: String,
+    #[serde(default)]
+    code: String,
+}
+
+/// Create the first (admin) account with the setup code. It takes over any documents
+/// saved before accounts existed.
+async fn auth_setup(State(app): State<App>, headers: HeaderMap, Json(f): Json<LoginForm>) -> ApiResult<Response> {
+    let acc = accounts_of(&app)?;
+    let (user, token) = acc.setup(&f.code, &f.username, &f.password).await.map_err(auth_err)?;
+    app.adopt_existing_library(&user.id)?;
+    app.space(&user.id)?;
+    Ok(signed_in(&user, &token, &headers))
+}
+
+async fn auth_login(State(app): State<App>, Extension(addr): Extension<ClientAddr>, headers: HeaderMap, Json(f): Json<LoginForm>) -> ApiResult<Response> {
+    let acc = accounts_of(&app)?;
+    let (user, token) = acc.login(&f.username, &f.password, &addr.0).await.map_err(auth_err)?;
+    Ok(signed_in(&user, &token, &headers))
+}
+
+async fn auth_logout(State(app): State<App>, headers: HeaderMap) -> Response {
+    if let (Some(acc), Some(token)) = (&app.accounts, cookie_value(&headers, SESSION_COOKIE)) {
+        acc.logout(&token).await;
+    }
+    let mut res = Json(json!({"ok": true})).into_response();
+    res.headers_mut().insert(header::SET_COOKIE, session_cookie("", &headers, 0));
+    res
+}
+
+#[derive(Deserialize)]
+struct PasswordForm {
+    #[serde(default)]
+    current: String,
+    password: String,
+}
+
+/// Change your own password (other devices are signed out).
+async fn change_password(
+    State(app): State<App>,
+    user: Option<Extension<accounts::User>>,
+    headers: HeaderMap,
+    Json(f): Json<PasswordForm>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let acc = accounts_of(&app)?;
+    let Some(Extension(user)) = user else { return Err(AppError(StatusCode::UNAUTHORIZED, "Please sign in.".into())) };
+    let keep = cookie_value(&headers, SESSION_COOKIE);
+    acc.set_password(&user.id, Some(&f.current), &f.password, keep.as_deref()).await.map_err(auth_err)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn list_users(State(app): State<App>, user: Option<Extension<accounts::User>>) -> ApiResult<Json<Vec<accounts::UserInfo>>> {
+    let (acc, _) = admin_of(&app, user)?;
+    Ok(Json(acc.list().await))
+}
+
+#[derive(Deserialize)]
+struct NewUser {
+    username: String,
+    password: String,
+    #[serde(default)]
+    admin: bool,
+}
+
+async fn add_user(State(app): State<App>, user: Option<Extension<accounts::User>>, Json(f): Json<NewUser>) -> ApiResult<Json<accounts::UserInfo>> {
+    let (acc, _) = admin_of(&app, user)?;
+    Ok(Json(acc.add(&f.username, &f.password, f.admin).await.map_err(auth_err)?))
+}
+
+/// Remove an account and everything in it.
+async fn remove_user(State(app): State<App>, user: Option<Extension<accounts::User>>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    let (acc, me) = admin_of(&app, user)?;
+    if id == me.id {
+        return Err(bad("You can't remove your own account."));
+    }
+    if !storage::valid_id(&id) {
+        return Err(bad("No such account."));
+    }
+    acc.remove(&id).await.map_err(auth_err)?;
+    app.spaces.lock().unwrap().remove(&id);
+    let _ = std::fs::remove_dir_all(app.user_dir(&id));
+    Ok(Json(json!({"ok": true})))
+}
+
+/// An admin sets a new password for someone (they're signed out everywhere).
+async fn reset_password(
+    State(app): State<App>,
+    user: Option<Extension<accounts::User>>,
+    Path(id): Path<String>,
+    Json(f): Json<PasswordForm>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (acc, _) = admin_of(&app, user)?;
+    acc.set_password(&id, None, &f.password, None).await.map_err(auth_err)?;
+    Ok(Json(json!({"ok": true})))
 }
 
 // ------------------------------------------------------------------ static UI
@@ -466,7 +729,7 @@ fn strip_code_fence(text: &str) -> String {
 
 // ------------------------------------------------------------------ API handlers
 
-async fn status(State(st): State<Shared>) -> Json<serde_json::Value> {
+async fn status(Extension(st): Extension<Shared>) -> Json<serde_json::Value> {
     Json(match st.active_ai().await {
         Some(a) => json!({"ai": true, "provider": a.id, "provider_label": a.label, "model": a.model}),
         None => json!({"ai": false}),
@@ -474,7 +737,7 @@ async fn status(State(st): State<Shared>) -> Json<serde_json::Value> {
 }
 
 /// Services, whether each has a key saved, and the chosen model. Keys are never returned.
-async fn get_settings(State(st): State<Shared>) -> Json<serde_json::Value> {
+async fn get_settings(Extension(st): Extension<Shared>) -> Json<serde_json::Value> {
     let ai = st.ai.read().await;
     let providers: Vec<_> = PROVIDERS
         .iter()
@@ -496,6 +759,26 @@ async fn get_settings(State(st): State<Shared>) -> Json<serde_json::Value> {
     Json(json!({"active": ai.active, "providers": providers, "app": app, "speech": speech}))
 }
 
+/// Previous conversations, newest first.
+async fn list_chats(Extension(st): Extension<Shared>) -> Json<Vec<chats::Summary>> {
+    Json(st.chats.list().await)
+}
+
+async fn get_chat(Extension(st): Extension<Shared>, Path(id): Path<String>) -> ApiResult<Json<chats::Chat>> {
+    st.chats.get(&id).await.map(Json).ok_or_else(|| AppError(StatusCode::NOT_FOUND, "That conversation no longer exists.".into()))
+}
+
+async fn save_chat(Extension(st): Extension<Shared>, Path(id): Path<String>, Json(chat): Json<chats::Chat>) -> ApiResult<Json<serde_json::Value>> {
+    if !st.chats.save(&id, chat).await? {
+        return Err(bad("Bad conversation id."));
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn delete_chat(Extension(st): Extension<Shared>, Path(id): Path<String>) -> Json<serde_json::Value> {
+    Json(json!({"ok": st.chats.delete(&id).await}))
+}
+
 #[derive(Deserialize)]
 struct SpeakForm {
     text: String,
@@ -503,7 +786,7 @@ struct SpeakForm {
 }
 
 /// Read a passage aloud in a Gemini voice (WAV). Saved clips are reused.
-async fn speak(State(st): State<Shared>, Json(f): Json<SpeakForm>) -> ApiResult<Response> {
+async fn speak(Extension(st): Extension<Shared>, Json(f): Json<SpeakForm>) -> ApiResult<Response> {
     let text = f.text.trim();
     if text.is_empty() || text.chars().count() > tts::MAX_CHARS {
         return Err(bad("Nothing to read, or too much at once."));
@@ -526,7 +809,7 @@ async fn speak(State(st): State<Shared>, Json(f): Json<SpeakForm>) -> ApiResult<
 }
 
 /// Desktop app: check for an update now. The app shows the result in a native dialog.
-async fn check_for_update(State(st): State<Shared>) -> Response {
+async fn check_for_update(Extension(st): Extension<Shared>) -> Response {
     match &st.updates {
         Some(u) if u.check.send(()).is_ok() => (StatusCode::ACCEPTED, Json(json!({"ok": true}))).into_response(),
         _ => (StatusCode::NOT_FOUND, Json(json!({"detail": "Updates are only available in the desktop app."}))).into_response(),
@@ -587,14 +870,14 @@ async fn fetch_models(st: &Shared, a: &Active) -> ApiResult<Vec<openai::ModelInf
 }
 
 /// Check the key and list the models it can use.
-async fn list_models(State(st): State<Shared>, Json(f): Json<ProviderForm>) -> ApiResult<Json<serde_json::Value>> {
+async fn list_models(Extension(st): Extension<Shared>, Json(f): Json<ProviderForm>) -> ApiResult<Json<serde_json::Value>> {
     let a = form_to_active(&st, &f, false).await?;
     let models = fetch_models(&st, &a).await?;
     Ok(Json(json!({"models": models})))
 }
 
 /// Save a service's key/model/address and make it the active one.
-async fn save_settings(State(st): State<Shared>, Json(f): Json<ProviderForm>) -> ApiResult<Json<serde_json::Value>> {
+async fn save_settings(Extension(st): Extension<Shared>, Json(f): Json<ProviderForm>) -> ApiResult<Json<serde_json::Value>> {
     let a = form_to_active(&st, &f, true).await?;
     fetch_models(&st, &a).await?; // proves the key and address work
     let mut ai = st.ai.write().await;
@@ -609,11 +892,11 @@ async fn save_settings(State(st): State<Shared>, Json(f): Json<ProviderForm>) ->
     Ok(Json(json!({"ai": true, "provider": a.id, "provider_label": a.label, "model": a.model})))
 }
 
-async fn list_docs(State(st): State<Shared>) -> Json<Vec<Meta>> {
+async fn list_docs(Extension(st): Extension<Shared>) -> Json<Vec<Meta>> {
     Json(st.lib.list())
 }
 
-async fn upload(State(st): State<Shared>, mut form: Multipart) -> ApiResult<Json<Vec<Meta>>> {
+async fn upload(Extension(st): Extension<Shared>, mut form: Multipart) -> ApiResult<Json<Vec<Meta>>> {
     let mut files = Vec::new();
     while let Some(field) = form.next_field().await.map_err(|e| bad(e.to_string()))? {
         let raw = field.file_name().unwrap_or("document").to_string();
@@ -661,7 +944,7 @@ async fn upload(State(st): State<Shared>, mut form: Multipart) -> ApiResult<Json
     Ok(Json(created))
 }
 
-async fn get_doc(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+async fn get_doc(Extension(st): Extension<Shared>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     let dir = st.lib.dir(&id).ok_or_else(not_found)?;
     let meta = st.lib.read(&id)?;
     let html = std::fs::read_to_string(dir.join("content.html")).unwrap_or_default();
@@ -684,13 +967,13 @@ fn file_response(path: &std::path::Path, download_name: Option<&str>) -> ApiResu
     Ok((headers, data).into_response())
 }
 
-async fn get_original(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn get_original(Extension(st): Extension<Shared>, Path(id): Path<String>) -> ApiResult<Response> {
     let dir = st.lib.dir(&id).ok_or_else(not_found)?;
     let meta = st.lib.read(&id)?;
     file_response(&dir.join(&meta.file), Some(&meta.filename))
 }
 
-async fn get_media(State(st): State<Shared>, Path((id, path)): Path<(String, String)>) -> ApiResult<Response> {
+async fn get_media(Extension(st): Extension<Shared>, Path((id, path)): Path<(String, String)>) -> ApiResult<Response> {
     let dir = st.lib.dir(&id).ok_or_else(not_found)?;
     let media = dir.join("media").canonicalize().map_err(|_| not_found())?;
     let target = dir.join(&path).canonicalize().map_err(|_| not_found())?;
@@ -706,7 +989,7 @@ const READALONG_FILE: &str = "readalong-v3.json";
 const PAGE_WIDTH: f64 = 1400.0;
 
 /// Sentences and their positions on the original pages, built on first use.
-async fn get_readalong(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn get_readalong(Extension(st): Extension<Shared>, Path(id): Path<String>) -> ApiResult<Response> {
     let dir = st.lib.dir(&id).ok_or_else(not_found)?;
     let meta = st.lib.read(&id)?;
     if meta.kind != "pdf" {
@@ -735,7 +1018,7 @@ async fn get_readalong(State(st): State<Shared>, Path(id): Path<String>) -> ApiR
 }
 
 /// One page of the original PDF as an image, rendered on first use and cached.
-async fn get_page_image(State(st): State<Shared>, Path((id, page)): Path<(String, usize)>) -> ApiResult<Response> {
+async fn get_page_image(Extension(st): Extension<Shared>, Path((id, page)): Path<(String, usize)>) -> ApiResult<Response> {
     let dir = st.lib.dir(&id).ok_or_else(not_found)?;
     let meta = st.lib.read(&id)?;
     if meta.kind != "pdf" || page == 0 || meta.pages.is_some_and(|n| page > n) {
@@ -761,7 +1044,7 @@ async fn get_page_image(State(st): State<Shared>, Path((id, page)): Path<(String
     Ok(resp)
 }
 
-async fn start_enhance(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Meta>> {
+async fn start_enhance(Extension(st): Extension<Shared>, Path(id): Path<String>) -> ApiResult<Json<Meta>> {
     st.lib.dir(&id).ok_or_else(not_found)?;
     let meta = st.lib.read(&id)?;
     if meta.kind != "pdf" {
@@ -786,13 +1069,13 @@ struct Rename {
     name: String,
 }
 
-async fn rename(State(st): State<Shared>, Path(id): Path<String>, Json(r): Json<Rename>) -> ApiResult<Json<Meta>> {
+async fn rename(Extension(st): Extension<Shared>, Path(id): Path<String>, Json(r): Json<Rename>) -> ApiResult<Json<Meta>> {
     st.lib.dir(&id).ok_or_else(not_found)?;
     let name = r.name.trim().to_string();
     Ok(Json(st.lib.update(&id, |m| m.name = if name.is_empty() { "Untitled".into() } else { name })?))
 }
 
-async fn delete_doc(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+async fn delete_doc(Extension(st): Extension<Shared>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     st.lib.dir(&id).ok_or_else(not_found)?;
     st.lib.delete(&id)?;
     Ok(Json(json!({"ok": true})))
@@ -810,7 +1093,7 @@ struct ChatRequest {
     messages: Vec<Turn>,
 }
 
-async fn chat(State(st): State<Shared>, Json(req): Json<ChatRequest>) -> ApiResult<Response> {
+async fn chat(Extension(st): Extension<Shared>, Json(req): Json<ChatRequest>) -> ApiResult<Response> {
     let ai = st
         .active_ai()
         .await
@@ -867,17 +1150,10 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
-    fn app(password: Option<&str>, token: Option<&str>) -> Router {
+    /// An open single-library server (or the desktop app, with a token).
+    fn app(_password: Option<&str>, token: Option<&str>) -> Router {
         let dir = std::env::temp_dir().join(format!("lectern-test-{}", uuid::Uuid::new_v4().simple()));
-        router(
-            AppState::new(Config {
-                data_dir: dir,
-                password: password.map(str::to_string),
-                local_token: token.map(str::to_string),
-                updates: None,
-            })
-            .unwrap(),
-        )
+        router(Hub::new(Config { data_dir: dir, accounts: false, password: None, local_token: token.map(str::to_string), updates: None }).unwrap())
     }
 
     async fn get(app: &Router, uri: &str, headers: &[(&str, &str)]) -> Response {
@@ -911,13 +1187,8 @@ mod tests {
         let (check, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let dir = std::env::temp_dir().join(format!("lectern-test-{}", uuid::Uuid::new_v4().simple()));
         let desktop = router(
-            AppState::new(Config {
-                data_dir: dir,
-                password: None,
-                local_token: None,
-                updates: Some(Updates { version: "9.8.7".into(), check }),
-            })
-            .unwrap(),
+            Hub::new(Config { data_dir: dir, accounts: false, password: None, local_token: None, updates: Some(Updates { version: "9.8.7".into(), check }) })
+                .unwrap(),
         );
         let settings = get(&desktop, "/api/settings", &[]).await;
         let body = axum::body::to_bytes(settings.into_body(), usize::MAX).await.unwrap();
@@ -947,14 +1218,77 @@ mod tests {
         assert_eq!(v["speech"]["gemini"], false);
     }
 
+    async fn post_json(app: &Router, uri: &str, body: serde_json::Value, cookie: Option<&str>) -> Response {
+        let mut req = Request::post(uri).header("content-type", "application/json");
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        app.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap()
+    }
+
+    fn session_of(res: &Response) -> String {
+        res.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string()
+    }
+
+    async fn json_of(res: Response) -> serde_json::Value {
+        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+    }
+
     #[tokio::test]
-    async fn password_gate() {
-        let app = app(Some("s3cret"), None);
-        let ok = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("any:s3cret"));
-        let bad = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("any:nope"));
+    async fn browser_version_has_separate_accounts() {
+        let dir = std::env::temp_dir().join(format!("lectern-test-{}", uuid::Uuid::new_v4().simple()));
+        // A document saved before accounts existed.
+        let old = Library::open(dir.join("library")).unwrap();
+        let old_doc = Meta {
+            id: "c".repeat(32), name: "Notes".into(), filename: "notes.md".into(), file: "original.md".into(), kind: "md".into(),
+            status: "ready".into(), created: 1.0, source: None, pages: None, error: None, enhancing: false, progress: None, enhance_error: None,
+        };
+        std::fs::create_dir_all(dir.join("library").join(&old_doc.id)).unwrap();
+        old.create(&old_doc).unwrap();
+        drop(old);
+        let app = router(Hub::new(Config { data_dir: dir.clone(), accounts: true, password: Some("app-pass".into()), local_token: None, updates: None }).unwrap());
+
+        // Signed out: the sign-in page, and no data.
+        let index = get(&app, "/", &[]).await;
+        assert!(String::from_utf8_lossy(&axum::body::to_bytes(index.into_body(), usize::MAX).await.unwrap()).contains("login"));
         assert_eq!(get(&app, "/api/docs", &[]).await.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(get(&app, "/api/docs", &[("authorization", &bad)]).await.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(get(&app, "/api/docs", &[("authorization", &ok)]).await.status(), StatusCode::OK);
+        assert_eq!(get(&app, "/api/chats", &[]).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(get(&app, "/static/app.css", &[]).await.status(), StatusCode::OK);
+        assert_eq!(json_of(get(&app, "/api/auth/state", &[]).await).await["setup"], true);
+
+        // The admin is created with the setup code and takes over the old library.
+        let bad = post_json(&app, "/api/auth/setup", json!({"code": "wrong", "username": "alex", "password": "long enough"}), None).await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let res = post_json(&app, "/api/auth/setup", json!({"code": "app-pass", "username": "alex", "password": "long enough"}), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let alex = session_of(&res);
+        let docs = json_of(get(&app, "/api/docs", &[("cookie", &alex)]).await).await;
+        assert_eq!(docs[0]["id"], old_doc.id);
+
+        // The admin adds Sam, who signs in and sees an empty library of their own.
+        let res = post_json(&app, "/api/users", json!({"username": "sam", "password": "sams password"}), Some(&alex)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let sam_id = json_of(res).await["id"].as_str().unwrap().to_string();
+        let res = post_json(&app, "/api/auth/login", json!({"username": "sam", "password": "sams password"}), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let sam = session_of(&res);
+        assert_eq!(json_of(get(&app, "/api/docs", &[("cookie", &sam)]).await).await, json!([]));
+        assert_eq!(get(&app, &format!("/api/docs/{}", old_doc.id), &[("cookie", &sam)]).await.status(), StatusCode::NOT_FOUND);
+        // Sam isn't an admin.
+        assert_eq!(get(&app, "/api/users", &[("cookie", &sam)]).await.status(), StatusCode::FORBIDDEN);
+        let wrong = post_json(&app, "/api/auth/login", json!({"username": "sam", "password": "nope nope"}), None).await;
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        // Signing out ends the session.
+        let out = post_json(&app, "/api/auth/logout", json!({}), Some(&sam)).await;
+        assert!(out.headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+        assert_eq!(get(&app, "/api/docs", &[("cookie", &sam)]).await.status(), StatusCode::UNAUTHORIZED);
+
+        // Removing Sam deletes their files.
+        let del = app.clone().oneshot(Request::delete(format!("/api/users/{sam_id}")).header("cookie", &alex).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        assert!(!dir.join("users").join(&sam_id).exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

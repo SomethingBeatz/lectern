@@ -111,8 +111,9 @@ fn main() {
             let token = uuid::Uuid::new_v4().simple().to_string();
             let (check, requests) = tokio::sync::mpsc::unbounded_channel();
             answer_update_requests(app.handle().clone(), requests);
-            let state = lectern_core::AppState::new(lectern_core::Config {
+            let state = lectern_core::Hub::new(lectern_core::Config {
                 data_dir,
+                accounts: false,
                 password: None,
                 local_token: Some(token.clone()),
                 updates: Some(lectern_core::Updates {

@@ -11,7 +11,8 @@ const state = {
   loadedVersion: null,
   ai: false,
   selected: new Set(store.get("selected", [])),
-  chat: [],          // [{role, content}]
+  chat: [],          // [{role, content, display?, quote?}]
+  chatId: null,      // saved conversation id, once there's something to save
   busy: false,
   pendingSelection: null,
 };
@@ -60,6 +61,8 @@ function confirmDialog(title, message, okLabel = "OK") {
 
 async function api(path, opts = {}) {
   const res = await fetch(path, opts);
+  // Signed out (or the session ended): back to the sign-in page.
+  if (res.status === 401 && state.user) { location.reload(); throw new Error("Please sign in."); }
   if (!res.ok) {
     let msg = res.statusText;
     try { msg = (await res.json()).detail || msg; } catch { /* not JSON */ }
@@ -726,8 +729,9 @@ async function sendMessage(text) {
   const content = selection
     ? `About this passage from the document${docs.length === 1 ? ` "${docs[0].name}"` : ""}:\n\n${selection.split("\n").map((l) => "> " + l).join("\n")}\n\n${question}`
     : question;
+  closeHistory();
   addMessage("user", question, { quote: selection });
-  state.chat.push({ role: "user", content });
+  state.chat.push({ role: "user", content, display: question, ...(selection ? { quote: selection } : {}) });
 
   const el = addMessage("assistant");
   const body = el.querySelector(".body");
@@ -744,7 +748,7 @@ async function sendMessage(text) {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ doc_ids: docs.map((d) => d.id), messages: state.chat }),
+      body: JSON.stringify({ doc_ids: docs.map((d) => d.id), messages: state.chat.map(({ role, content }) => ({ role, content })) }),
     });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
     const reader = res.body.getReader();
@@ -773,8 +777,92 @@ async function sendMessage(text) {
     addMessage("error", e.message);
   } finally {
     state.busy = false; $("#send").disabled = false;
+    saveChat(docs);
   }
 }
+
+/* ---- conversation history (saved on the Lectern server) ---- */
+async function saveChat(docs) {
+  if (!state.chat.length) return;
+  state.chatId ??= crypto.randomUUID().replaceAll("-", "");
+  state.chatDocs = [...new Set([...(state.chatDocs || []), ...docs.map((d) => d.name)])];
+  const first = state.chat.find((m) => m.role === "user");
+  const title = (first?.display || first?.content || "Conversation").replace(/\s+/g, " ").trim();
+  try {
+    await api(`/api/chats/${state.chatId}`, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, docs: state.chatDocs, messages: state.chat }),
+    });
+  } catch { /* the conversation still works; it just isn't saved */ }
+}
+
+function clearChat() {
+  state.chat = []; state.chatId = null; state.chatDocs = [];
+  $("#chat").querySelectorAll(".msg").forEach((m) => m.remove());
+  $("#chat-intro").hidden = false;
+}
+
+function showChat(chat) {
+  clearChat();
+  state.chatId = chat.id; state.chatDocs = chat.docs || [];
+  for (const m of chat.messages) {
+    if (m.role === "user") addMessage("user", m.display ?? m.content, { quote: m.quote });
+    else if (m.role === "assistant") {
+      const el = addMessage("assistant");
+      const body = el.querySelector(".body");
+      body.innerHTML = renderMarkdown(m.content);
+      renderMath(body);
+      addMessageTools(el, m.content);
+    }
+    state.chat.push(m);
+  }
+  $("#chat").scrollTop = $("#chat").scrollHeight;
+}
+
+const whenText = (secs) => {
+  const d = new Date(secs * 1000), now = new Date();
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (d.toDateString() === now.toDateString()) return `Today ${time}`;
+  if (d.toDateString() === new Date(now - 864e5).toDateString()) return `Yesterday ${time}`;
+  return d.toLocaleDateString([], { day: "numeric", month: "short", ...(d.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}) });
+};
+
+async function openHistory() {
+  const list = $("#history-list");
+  list.innerHTML = `<li class="history-empty">Loading…</li>`;
+  $("#history").hidden = false; $("#chat").hidden = true;
+  $("#chat-history").setAttribute("aria-expanded", "true");
+  let chats = [];
+  try { chats = await api("/api/chats"); } catch (e) { list.innerHTML = `<li class="history-empty">${escapeHtml(e.message)}</li>`; return; }
+  if (!chats.length) { list.innerHTML = `<li class="history-empty">No saved conversations yet. They're saved here as you chat.</li>`; return; }
+  list.innerHTML = chats.map((c) => `
+    <li class="history-item${c.id === state.chatId ? " current" : ""}" data-id="${c.id}">
+      <button class="history-open" data-id="${c.id}">
+        <span class="history-name">${escapeHtml(c.title)}</span>
+        <span class="history-meta">${escapeHtml(whenText(c.updated))} · ${Math.ceil(c.count / 2)} ${c.count > 2 ? "questions" : "question"}${c.docs.length ? " · " + escapeHtml(c.docs.join(", ")) : ""}</span>
+      </button>
+      <button class="history-delete" data-id="${c.id}" aria-label="Delete this conversation" title="Delete">×</button>
+    </li>`).join("");
+}
+function closeHistory() {
+  $("#history").hidden = true; $("#chat").hidden = false;
+  $("#chat-history").setAttribute("aria-expanded", "false");
+}
+$("#chat-history").onclick = () => ($("#history").hidden ? openHistory() : closeHistory());
+$("#history-list").onclick = async (e) => {
+  const del = e.target.closest(".history-delete");
+  const open = e.target.closest(".history-open");
+  if (del) {
+    if (!(await confirmDialog("Delete this conversation?", "It will be removed from your history. This can't be undone.", "Delete"))) return;
+    try { await api(`/api/chats/${del.dataset.id}`, { method: "DELETE" }); } catch (err) { return toast(err.message); }
+    if (del.dataset.id === state.chatId) state.chatId = null; // keep it on screen; a new question starts a new saved chat
+    openHistory();
+  } else if (open) {
+    if (state.busy) return toast("Wait for the current answer to finish.");
+    try { showChat(await api(`/api/chats/${open.dataset.id}`)); } catch (err) { return toast(err.message); }
+    closeHistory();
+  }
+};
 
 $("#composer").onsubmit = (e) => { e.preventDefault(); const t = $("#prompt").value; $("#prompt").value = ""; autoGrow(); sendMessage(t); };
 const autoGrow = () => { const t = $("#prompt"); t.style.height = "auto"; t.style.height = Math.min(160, t.scrollHeight) + "px"; };
@@ -783,11 +871,87 @@ $("#prompt").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.sh
 $("#quick").onclick = (e) => { if (e.target.dataset.prompt) sendMessage(e.target.dataset.prompt); };
 $("#new-chat").onclick = () => {
   if (state.busy) return;
-  state.chat = [];
-  $("#chat").querySelectorAll(".msg").forEach((m) => m.remove());
-  $("#chat-intro").hidden = false;
+  clearChat();
+  closeHistory();
 };
 $("#selection-clear").onclick = () => { state.pendingSelection = null; $("#selection-chip").hidden = true; };
+
+/* ======================================================== account (browser version) */
+state.user = null;
+async function loadAccount() {
+  try {
+    const s = await api("/api/auth/state");
+    if (s.mode !== "accounts" || !s.user) return;
+    state.user = s.user;
+    $("#account-btn").hidden = false;
+    $("#account-btn").title = `Account (${s.user.username})`;
+  } catch { /* single library */ }
+}
+loadAccount();
+
+async function fillUsers() {
+  const list = $("#user-list");
+  let users = [];
+  try { users = await api("/api/users"); } catch (e) { list.innerHTML = `<li>${escapeHtml(e.message)}</li>`; return; }
+  list.innerHTML = users.map((u) => `
+    <li data-id="${u.id}">
+      <span class="who">${escapeHtml(u.username)} ${u.admin ? '<span class="badge">admin</span>' : ""}${u.id === state.user.id ? ' <span class="badge">(you)</span>' : ""}</span>
+      <button type="button" class="btn btn-ghost btn-sm" data-act="reset">New password</button>
+      ${u.id === state.user.id ? "" : '<button type="button" class="btn btn-ghost btn-sm" data-act="remove">Remove</button>'}
+    </li>`).join("");
+}
+
+$("#account-btn").onclick = () => {
+  $("#account-name").textContent = state.user.username;
+  $("#account-admin").hidden = !state.user.admin;
+  $("#users-section").hidden = !state.user.admin;
+  $("#pw-error").hidden = $("#nu-error").hidden = true;
+  $("#password-form").reset(); $("#add-user-form").reset();
+  if (state.user.admin) fillUsers();
+  $("#account").showModal();
+};
+$("#account-close").onclick = () => $("#account").close();
+$("#sign-out").onclick = async () => {
+  try { await fetch("/api/auth/logout", { method: "POST" }); } finally { location.reload(); }
+};
+$("#password-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("#pw-error").hidden = true;
+  try {
+    await api("/api/auth/password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ current: $("#pw-current").value, password: $("#pw-new").value }) });
+    e.target.reset();
+    toast("Password changed. Other devices have been signed out.");
+  } catch (err) { $("#pw-error").textContent = err.message; $("#pw-error").hidden = false; }
+};
+$("#add-user-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("#nu-error").hidden = true;
+  try {
+    const u = await api("/api/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: $("#nu-name").value, password: $("#nu-password").value, admin: $("#nu-admin").checked }) });
+    e.target.reset();
+    toast(`Added ${u.username}. They can sign in now.`);
+    fillUsers();
+  } catch (err) { $("#nu-error").textContent = err.message; $("#nu-error").hidden = false; }
+};
+$("#user-list").onclick = async (e) => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const li = btn.closest("li"), id = li.dataset.id, name = li.querySelector(".who").firstChild.textContent.trim();
+  if (btn.dataset.act === "remove") {
+    $("#account").close();
+    const ok = await confirmDialog(`Remove ${name}?`, "Their account, documents and conversations are deleted. This can't be undone.", "Remove");
+    $("#account").showModal();
+    if (!ok) return;
+    try { await api(`/api/users/${id}`, { method: "DELETE" }); toast(`Removed ${name}.`); fillUsers(); } catch (err) { toast(err.message); }
+  } else {
+    const pw = prompt(`New password for ${name} (at least 8 characters):`);
+    if (pw === null) return;
+    try {
+      await api(`/api/users/${id}/password`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: pw }) });
+      toast(`Password changed for ${name}. They've been signed out everywhere.`);
+    } catch (err) { toast(err.message); }
+  }
+};
 
 /* ======================================================== settings */
 const ai = { providers: [], active: null, models: {} };
