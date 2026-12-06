@@ -9,6 +9,7 @@ pub mod pdfmath;
 pub mod settings;
 mod tts;
 pub mod storage;
+mod chats;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,6 +64,7 @@ pub struct Updates {
 
 pub struct AppState {
     lib: Library,
+    chats: chats::Chats,
     pandoc: Pandoc,
     claude: Claude,
     openai: OpenAi,
@@ -93,6 +95,7 @@ impl AppState {
         std::fs::create_dir_all(&cfg.data_dir)?;
         let state = Arc::new(AppState {
             lib: Library::open(cfg.data_dir.join("library"))?,
+            chats: chats::Chats::open(cfg.data_dir.join("chats"))?,
             pandoc: Pandoc::new(&cfg.data_dir)?,
             claude: Claude::new(),
             openai: OpenAi::new(),
@@ -134,6 +137,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/chat", post(chat))
         .route("/api/update", post(check_for_update))
         .route("/api/tts", post(speak))
+        .route("/api/chats", get(list_chats))
+        .route("/api/chats/{id}", get(get_chat).put(save_chat).delete(delete_chat))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .layer(middleware::from_fn_with_state(state.clone(), gate))
         .layer(middleware::map_response(isolate))
@@ -494,6 +499,26 @@ async fn get_settings(State(st): State<Shared>) -> Json<serde_json::Value> {
     // Gemini voices need a Gemini key, whichever service the assistant uses.
     let speech = json!({"gemini": ai.key_for("gemini").is_some()});
     Json(json!({"active": ai.active, "providers": providers, "app": app, "speech": speech}))
+}
+
+/// Previous conversations, newest first.
+async fn list_chats(State(st): State<Shared>) -> Json<Vec<chats::Summary>> {
+    Json(st.chats.list().await)
+}
+
+async fn get_chat(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<chats::Chat>> {
+    st.chats.get(&id).await.map(Json).ok_or_else(|| AppError(StatusCode::NOT_FOUND, "That conversation no longer exists.".into()))
+}
+
+async fn save_chat(State(st): State<Shared>, Path(id): Path<String>, Json(chat): Json<chats::Chat>) -> ApiResult<Json<serde_json::Value>> {
+    if !st.chats.save(&id, chat).await? {
+        return Err(bad("Bad conversation id."));
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn delete_chat(State(st): State<Shared>, Path(id): Path<String>) -> Json<serde_json::Value> {
+    Json(json!({"ok": st.chats.delete(&id).await}))
 }
 
 #[derive(Deserialize)]
