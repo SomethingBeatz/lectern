@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use tauri::webview::NewWindowResponse;
+use tauri::webview::{DownloadEvent, NewWindowResponse};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::UpdaterExt;
@@ -143,6 +143,12 @@ fn main() {
                     }
                     let _ = open::that(url.as_str());
                     false
+                })
+                // Downloads (study-assistant exports) go straight into the Downloads folder;
+                // a name that's taken gets " (1)", " (2)"...
+                .on_download(|_, event| match event {
+                    DownloadEvent::Requested { url, .. } => is_local(&url),
+                    _ => true,
                 })
                 .on_new_window(|url, _| {
                     let _ = open::that(url.as_str());

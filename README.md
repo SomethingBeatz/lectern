@@ -10,7 +10,7 @@ A study reader for **PDFs, Word documents and LaTeX** that renders maths properl
   - **Gemini voices:** 30 voices made by Google Gemini, available once a Gemini key is set up in Settings. Google's free tier allows only a few speech requests a day, so Lectern sends long passages at a time and saves the audio, which makes replays free.
   - **This computer's own voices.**
 - **Read along with the original PDF.** PDFs open on their original pages, pictures and layout included. The sentence being read is highlighted on the page, and you can click any sentence to start from there. Speech uses the rebuilt text, so equations are read properly. Repeated headers and footers are skipped.
-- **Study assistant.** Ask questions about one document or tick several to use them together. Quick actions: summarise, explain the equations, quiz me, flashcards, explain simply. Select a passage and press **Explain**. Answers render with LaTeX and can be read aloud too. Conversations are saved: **History** lists previous ones to reopen and continue, newest first.
+- **Study assistant.** Ask questions about one document or tick several to use them together. Quick actions: summarise, explain the equations, quiz me, flashcards, mock paper, explain simply. Select a passage and press **Explain**. Answers render with LaTeX and can be read aloud too. Conversations are saved: **History** lists previous ones to reopen and continue, newest first. **Download** any answer, or **Export** the whole conversation, as a Word document (equations included) or Markdown; flashcards also download as a CSV for Anki or Quizlet, and mock papers can be saved without their mark scheme.
 - **Easy on the eyes.** Light and dark themes, adjustable text size, and a choice of serif, sans or Atkinson Hyperlegible fonts.
 
 Reading and read-aloud work without an API key. The assistant and PDF maths conversion need an API key from one of the supported services. Google Gemini has a free tier, and OpenRouter has free models. In Settings, models are grouped into Free, Paid and Price not listed, and you can show only the free ones. Claude gives the best results on maths-heavy PDFs.
@@ -144,7 +144,8 @@ Put an API key (e.g. `GEMINI_API_KEY=...`) in a `.env` file, or connect a servic
 crates/lectern-core/     the backend (library), served over HTTP by both apps
   src/lib.rs             routes, background conversion jobs, the sign-in / desktop-token gate
   src/accounts.rs        browser-version accounts: Argon2 passwords, sessions, lock-out
-  src/convert.rs         pandoc (docx/tex/md → HTML + Markdown), PDF text extraction and splitting
+  src/convert.rs         pandoc (docx/tex/md → HTML + Markdown, answers → Word), PDF text extraction and splitting
+  src/export.rs          downloads from the study assistant (Word, Markdown, flashcard CSV)
   src/claude.rs          Claude API: PDF → Markdown/LaTeX transcription, study-assistant chat
   src/openai.rs          the same for OpenAI-format services (OpenAI, Gemini, OpenRouter, custom)
   src/settings.rs        which AI service is used, with a saved key and model for each

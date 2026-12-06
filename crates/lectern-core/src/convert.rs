@@ -53,6 +53,10 @@ impl Pandoc {
     }
 
     fn run(&self, args: &[&str], cwd: &Path, stdin: Option<&str>) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.run_bytes(args, cwd, stdin)?).into_owned())
+    }
+
+    fn run_bytes(&self, args: &[&str], cwd: &Path, stdin: Option<&str>) -> Result<Vec<u8>> {
         let pandoc = self
             .path
             .as_ref()
@@ -77,7 +81,7 @@ impl Pandoc {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             bail!(if err.is_empty() { "pandoc failed".to_string() } else { err });
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out.stdout)
     }
 
     /// Word / LaTeX / Markdown / text -> (html, markdown).
@@ -98,6 +102,11 @@ impl Pandoc {
         let html = self.run(&html_args, cwd, None)?;
         let md = self.run(&["-f", reader, "-t", "markdown-raw_html", "--wrap=none", name], cwd, None)?;
         Ok((link_media(&html, doc_id), md))
+    }
+
+    /// Study-assistant Markdown -> a Word document. Equations become real Word equations.
+    pub fn markdown_to_docx(&self, md: &str, cwd: &Path) -> Result<Vec<u8>> {
+        self.run_bytes(&["-f", "markdown-raw_html", "-t", "docx", "-o", "-"], cwd, Some(md))
     }
 
     /// Claude's Markdown transcription -> HTML, with page markers.

@@ -10,6 +10,7 @@ pub mod settings;
 mod tts;
 pub mod storage;
 mod chats;
+mod export;
 pub mod accounts;
 
 use std::collections::HashMap;
@@ -80,6 +81,8 @@ pub struct AppState {
     ai: RwLock<AiSettings>,
     data_dir: PathBuf,
     updates: Option<Updates>,
+    /// Downloads prepared for the interface (see `export.rs`).
+    exports: export::Exports,
 }
 
 type Shared = Arc<AppState>;
@@ -124,6 +127,7 @@ impl AppState {
             ai: RwLock::new(AiSettings::load(&dir)),
             data_dir: dir,
             updates,
+            exports: export::Exports::default(),
         });
         resume_interrupted(&state);
         Ok(state)
@@ -218,6 +222,8 @@ pub fn router(app: App) -> Router {
         .route("/api/tts", post(speak))
         .route("/api/chats", get(list_chats))
         .route("/api/chats/{id}", get(get_chat).put(save_chat).delete(delete_chat))
+        .route("/api/export", post(make_export))
+        .route("/api/export/{id}", get(get_export))
         .route("/api/auth/state", get(auth_state))
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/login", post(auth_login))
@@ -730,10 +736,13 @@ fn strip_code_fence(text: &str) -> String {
 // ------------------------------------------------------------------ API handlers
 
 async fn status(Extension(st): Extension<Shared>) -> Json<serde_json::Value> {
-    Json(match st.active_ai().await {
+    let mut s = match st.active_ai().await {
         Some(a) => json!({"ai": true, "provider": a.id, "provider_label": a.label, "model": a.model}),
         None => json!({"ai": false}),
-    })
+    };
+    // The desktop app saves downloads straight into the Downloads folder.
+    s["desktop"] = json!(st.updates.is_some());
+    Json(s)
 }
 
 /// Services, whether each has a key saved, and the chosen model. Keys are never returned.
@@ -773,6 +782,43 @@ async fn save_chat(Extension(st): Extension<Shared>, Path(id): Path<String>, Jso
         return Err(bad("Bad conversation id."));
     }
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct ExportRequest {
+    /// Used for the file name.
+    title: String,
+    /// "docx", "md" or "csv".
+    format: String,
+    /// Markdown (for Word and Markdown) or the finished CSV.
+    content: String,
+}
+
+/// Make a download from the study assistant: Markdown into Word, or a file as it is.
+async fn make_export(Extension(st): Extension<Shared>, Json(req): Json<ExportRequest>) -> ApiResult<Json<serde_json::Value>> {
+    let (ext, mime) = export::format(&req.format).ok_or_else(|| bad("Unknown file type."))?;
+    let bytes = if ext == "docx" {
+        let md = export::answers_on_new_page(&req.content);
+        let st2 = st.clone();
+        tokio::task::spawn_blocking(move || st2.pandoc.markdown_to_docx(&md, &std::env::temp_dir())).await.map_err(anyhow::Error::from)??
+    } else {
+        req.content.into_bytes()
+    };
+    let id = st.exports.put(export::file_name(&req.title, ext), mime, bytes);
+    Ok(Json(json!({"url": format!("/api/export/{id}")})))
+}
+
+async fn get_export(Extension(st): Extension<Shared>, Path(id): Path<String>) -> ApiResult<Response> {
+    let (name, mime, bytes) = st
+        .exports
+        .get(&id)
+        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "That download has expired. Try again.".into()))?;
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_DISPOSITION, export::disposition(&name))
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(bytes))
+        .unwrap())
 }
 
 async fn delete_chat(Extension(st): Extension<Shared>, Path(id): Path<String>) -> Json<serde_json::Value> {
@@ -1216,6 +1262,40 @@ mod tests {
         let body = axum::body::to_bytes(settings.into_body(), usize::MAX).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["speech"]["gemini"], false);
+    }
+
+    #[tokio::test]
+    async fn study_assistant_answers_download_as_files() {
+        let app = app(None, None);
+        let make = |format: &str, content: &str| {
+            let body = json!({"title": "Flashcards: waves", "format": format, "content": content});
+            post_json(&app, "/api/export", body, None)
+        };
+        let json_of = |res: Response| async {
+            serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+        };
+        assert_eq!(make("exe", "x").await.status(), StatusCode::BAD_REQUEST);
+
+        let made = json_of(make("csv", "\"Front\",\"Back\"\n").await).await;
+        let file = get(&app, made["url"].as_str().unwrap(), &[]).await;
+        assert_eq!(file.status(), StatusCode::OK);
+        assert_eq!(file.headers()[header::CONTENT_TYPE], "text/csv; charset=utf-8");
+        assert!(file.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment; filename=\"Flashcards waves.csv\""));
+        let body = axum::body::to_bytes(file.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"\"Front\",\"Back\"\n");
+        assert_eq!(get(&app, "/api/export/0123456789abcdef0123456789abcdef", &[]).await.status(), StatusCode::NOT_FOUND);
+
+        // Word, with a real equation and the mark scheme on its own page (needs pandoc).
+        if convert::find_pandoc().is_none() {
+            return;
+        }
+        let md = "# Mock paper\n\n1. Solve $x^2 = 4$. [2 marks]\n\n## Mark scheme\n\n1. $x = \\pm 2$";
+        let made = json_of(make("docx", md).await).await;
+        let file = get(&app, made["url"].as_str().unwrap(), &[]).await;
+        let body = axum::body::to_bytes(file.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..2], b"PK", "a .docx is a zip file");
+        let docx = String::from_utf8_lossy(&body).to_string();
+        assert!(docx.contains("word/document.xml"));
     }
 
     async fn post_json(app: &Router, uri: &str, body: serde_json::Value, cookie: Option<&str>) -> Response {

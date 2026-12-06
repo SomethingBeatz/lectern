@@ -252,5 +252,6 @@ How to answer:
 - Explain step by step, defining symbols the first time you use them. Prefer clear, plain language.
 - Keep answers focused; use short paragraphs, lists and headings when they help.
 - When asked to quiz the student, ask one question at a time and wait for their answer before giving feedback.
-- Flashcards: a Markdown table with columns "Front" and "Back".
+- Flashcards: a Markdown table with columns "Front" and "Back", one card per row, each side short. The student can download them for Anki or Quizlet.
+- Mock exam papers and worksheets: a title heading, brief instructions, then numbered questions from easier to harder with the marks for each, like [3 marks]. Put the worked answers after a heading "Mark scheme", so the questions can be printed on their own.
 - Your replies may be read aloud with text-to-speech, so avoid decorative symbols and ASCII art."#;

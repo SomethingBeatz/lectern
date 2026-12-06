@@ -299,6 +299,14 @@ select {
   display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; padding: 24px; gap: 8px;
 }
 
+/* ---------- small menus (downloads) ---------- */
+.menu {
+  position: fixed; z-index: 30; display: flex; flex-direction: column; min-width: 220px; max-width: calc(100vw - 16px);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 4px; box-shadow: var(--shadow);
+}
+.menu button { border: 0; background: none; color: var(--text); text-align: left; padding: 8px 10px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 13.5px; }
+.menu button:hover, .menu button:focus-visible { background: var(--border); outline: none; }
+
 /* ---------- selection popover ---------- */
 .sel-pop {
   position: fixed; z-index: 20; display: flex; gap: 2px; background: var(--text); color: var(--bg);
