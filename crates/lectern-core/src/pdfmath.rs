@@ -925,6 +925,11 @@ pub fn page_sentences(p: &PageLayout) -> Vec<Sentence> {
                 pending_end = true;
             }
         }
+        // A line ending in a lone sign ("add –" / "add +") is a list of cases: the next
+        // line, if it starts with a capital, is a new sentence.
+        if l.tokens.last().is_some_and(|t| !t.math && matches!(t.text.as_str(), "-" | "–" | "−" | "+" | "±")) {
+            pending_end = true;
+        }
         prev_y = Some((l.y, l.size));
     }
     finish(&mut cur, &mut out);
@@ -972,15 +977,17 @@ mod tests {
         };
         put("Hi there. See e.g. this", 72.0, 700.0);
         put("line. End", 72.0, 686.0);
+        put("Up add +", 72.0, 672.0);
+        put("Down add –", 72.0, 658.0);
         glyphs.push(g(200.0, 650.0, 12.0, "𝑥𝑥"));
         glyphs.push(g(208.0, 650.0, 12.0, "="));
         glyphs.push(g(218.0, 650.0, 12.0, "1"));
         let s = page_sentences(&PageLayout { glyphs, bars: vec![] });
         let texts: Vec<String> = s.iter().map(|x| x.plain()).collect();
-        assert_eq!(texts, vec!["Hi there.", "See e.g. this line.", "End", "x=1"]);
+        assert_eq!(texts, vec!["Hi there.", "See e.g. this line.", "End Up add +", "Down add –", "x=1"]);
         assert_eq!(s[1].boxes.len(), 2, "spans two lines");
         assert!(s[1].boxes[0][0] > 100.0, "starts mid-line");
-        assert_eq!(s[3].parts, vec![Part::Math { m: "x=1".into(), d: true }]);
+        assert_eq!(s[4].parts, vec![Part::Math { m: "x=1".into(), d: true }]);
     }
 
     #[test]
